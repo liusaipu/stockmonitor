@@ -48,11 +48,13 @@ $F_OPEN       = 'f17'  # 今开
 
 $F_PREV_CLOSE = 'f18'  # 昨收
 
+$F_IOPV       = 'f441' # ETF IOPV 实时估值
+
 # ---------- 字段集合（按模式精简请求字段）----------
 
-$FULL_FIELDS    = 'f12,f13,f14,f2,f3,f4,f5,f6,f8,f10,f15,f16,f17,f18,f20,f21,f30'
+$FULL_FIELDS    = 'f12,f13,f14,f2,f3,f4,f5,f6,f8,f10,f15,f16,f17,f18,f20,f21,f30,f441'
 
-$STEALTH_FIELDS = 'f2,f3,f4,f6,f8,f10,f12,f13,f14,f20,f21,f30'  # f6 留给指数计算三市成交额
+$STEALTH_FIELDS = 'f2,f3,f4,f6,f8,f10,f12,f13,f14,f20,f21,f30,f441'  # f6 留给指数计算三市成交额
 
 # ---------- 表格宽度常量 ----------
 
@@ -78,7 +80,9 @@ function Fetch-Json($url, $timeout = 15, $retries = 1) {
 
         try {
 
-            return Invoke-RestMethod -Uri $url -TimeoutSec $timeout -UseBasicParsing -Headers $headers -DisableKeepAlive
+            $response = Invoke-WebRequest -Uri $url -TimeoutSec $timeout -UseBasicParsing -Headers $headers -DisableKeepAlive
+
+            return [Text.Encoding]::UTF8.GetString($response.RawContentStream.ToArray()) | ConvertFrom-Json
 
         } catch {
 
@@ -171,6 +175,8 @@ function Parse-SinaQuoteResponse($text) {
             f8 = '-'
 
             f10 = '-'
+
+            f441 = '-'
 
         }
 
@@ -329,6 +335,14 @@ function Format-Number($v, $digits = 2, $divisor = 1) {
 
 }
 
+function Format-DepthNumber($v, $digits = 2) {
+
+    if ($v -eq $null -or "$v" -eq '' -or "$v" -eq '-') { return '' }
+
+    return Format-Number $v $digits
+
+}
+
 function Format-Yi($v) {
 
     try { return "{0:F2}" -f ([double]$v / 1e8) } catch { return '-' }
@@ -407,6 +421,30 @@ function Format-PricePctPair($price, $pct, $totalWidth = 16, $minGap = 3) {
 function Test-IsETF($row) {
 
     return "$($row.f14)".ToUpper().Contains('ETF')
+
+}
+
+function Format-EtfPremiumRate($price, $iopv) {
+
+    try {
+
+        if ($price -eq $null -or $iopv -eq $null -or "$price" -eq '-' -or "$iopv" -eq '-') { return '-' }
+
+        $p = [double]$price
+
+        $nav = [double]$iopv
+
+        if ($p -le 0 -or $nav -le 0) { return '-' }
+
+        $premium = [math]::Round(($p / $nav - 1) * 100, 2)
+
+        if ($premium -eq 0) { $premium = 0 }
+
+        $sign = if ($premium -gt 0) { '+' } else { '' }
+
+        return $sign + (Format-Number $premium 2) + '%'
+
+    } catch { return '-' }
 
 }
 
@@ -662,7 +700,7 @@ function Save-MarketTotalCache {
 
 $script:maCachePath = Join-Path $PSScriptRoot '.ma_cache.json'
 
-$script:maCache = @{}   # secid -> @{ date; ma10; ma20; ma30; ma250 }
+$script:maCache = @{}   # secid -> @{ date; ma5; ma10; ma20; ma30; ma120; ma250 }
 
 function Load-MaCache {
 
@@ -706,6 +744,46 @@ $script:depthCachePath = Join-Path $PSScriptRoot '.depth_cache.json'
 
 $script:depthCache = @{}
 
+$script:depthCacheMaxAgeSeconds = 180
+
+function Test-DepthPairs($pairs) {
+
+    if ($pairs -eq $null -or $pairs.Count -ne 5) { return $false }
+
+    foreach ($pair in $pairs) {
+
+        if ($pair -eq $null -or $pair -is [string] -or $pair.Count -ne 2) { return $false }
+
+    }
+
+    return $true
+
+}
+
+function Get-FreshDepthCache($secid) {
+
+    $d = $script:depthCache[$secid]
+
+    if ($d -eq $null -or -not (Test-DepthPairs $d.asks) -or -not (Test-DepthPairs $d.bids)) { return $null }
+
+    try {
+
+        $fetchedAt = [DateTime]::ParseExact([string]$d.fetched_at, 'yyyy-MM-dd HH:mm:ss', $null)
+
+    } catch {
+
+        return $null
+
+    }
+
+    $age = ((Get-Date) - $fetchedAt).TotalSeconds
+
+    if ($age -lt 0 -or $age -gt $script:depthCacheMaxAgeSeconds) { return $null }
+
+    return $d
+
+}
+
 $script:depthUpdateJob = $null
 
 $script:depthJobSecid = $null
@@ -742,7 +820,7 @@ function Save-DepthCache {
 
     try {
 
-        $script:depthCache | ConvertTo-Json | Set-Content $script:depthCachePath -Encoding UTF8
+        $script:depthCache | ConvertTo-Json -Depth 5 | Set-Content $script:depthCachePath -Encoding UTF8
 
     } catch {
 
@@ -752,13 +830,11 @@ function Save-DepthCache {
 
 }
 
-# 只保留当天缓存，避免磁盘无限增长
+# 只保留结构有效且不超过 3 分钟的盘口缓存
 
 function Clear-StaleDepthCache {
 
-    $today = (Get-Date).ToString('yyyy-MM-dd')
-
-    $stale = @($script:depthCache.Keys | Where-Object { $script:depthCache[$_].date -ne $today })
+    $stale = @($script:depthCache.Keys | Where-Object { (Get-FreshDepthCache $_) -eq $null })
 
     foreach ($k in $stale) { $script:depthCache.Remove($k) }
 
@@ -814,7 +890,7 @@ function Fetch-DailyKlines($secid, $limit = 300) {
 
 function Get-DailyMAs($secid) {
 
-    # 只读当天缓存，不触发网络；缺失时启动后台补齐并返回 $null（对应区块暂不显示）
+    # 只读当天缓存；缺少 5 日值时后台补齐，已有周期继续显示
 
     $today = (Get-Date).ToString('yyyy-MM-dd')
 
@@ -822,8 +898,10 @@ function Get-DailyMAs($secid) {
 
     if ($cached -ne $null -and $cached.date -eq $today) {
 
-        if ($cached.ma10 -ne $null -or $cached.ma20 -ne $null -or $cached.ma30 -ne $null -or
-            $cached.ma120 -ne $null -or $cached.ma250 -ne $null) {
+        if ($cached.ma5 -eq $null) { Start-MaUpdate @($secid) }
+
+        if ($cached.ma5 -ne $null -or $cached.ma10 -ne $null -or $cached.ma20 -ne $null -or
+            $cached.ma30 -ne $null -or $cached.ma120 -ne $null -or $cached.ma250 -ne $null) {
 
             return $cached
 
@@ -892,7 +970,7 @@ $script:maUpdateJobScript = {
 
             $entry = @{ date = (Get-Date).ToString('yyyy-MM-dd') }
 
-            foreach ($period in @(10, 20, 30, 120, 250)) {
+            foreach ($period in @(5, 10, 20, 30, 120, 250)) {
 
                 if ($closes.Count -ge $period) {
 
@@ -928,7 +1006,7 @@ function Start-MaUpdate($secids) {
 
         $cached = $script:maCache[$secid]
 
-        if ($cached -eq $null -or $cached.date -ne $today) { $toUpdate += $secid }
+        if ($cached -eq $null -or $cached.date -ne $today -or $cached.ma5 -eq $null) { $toUpdate += $secid }
 
     }
 
@@ -1122,7 +1200,7 @@ function Search-SecIds($names) {
 
             $data = Fetch-Json "https://searchapi.eastmoney.com/api/suggest/get?input=$encoded&type=14&count=5" 10
 
-            $item = @($data.QuotationCodeTable.Data | Where-Object { $_.Name -eq $name } | Select-Object -First 1)
+            $item = @($data.QuotationCodeTable.Data | Where-Object { $_.Name -eq $name -or $_.Code -eq $name } | Select-Object -First 1)
 
             if ($item.Count -gt 0) {
 
@@ -1647,6 +1725,26 @@ $script:depthJobScript = {
 
     } catch {}
 
+    if ($name -and "$name".ToUpper().Contains('ETF')) {
+
+        try {
+
+            $iopvUrl = "https://push2.eastmoney.com/api/qt/ulist.np/get?fltt=2&invt=2&fields=f441&secids=$secid"
+
+            $iopvData = Invoke-RestMethod -Uri $iopvUrl -TimeoutSec 10 -UseBasicParsing -DisableKeepAlive -Headers @{ 'User-Agent' = 'Mozilla/5.0'; 'Referer' = 'https://quote.eastmoney.com/' }
+
+            $iopvRow = @($iopvData.data.diff)[0]
+
+            if ($iopvRow -ne $null -and $iopvRow.f441 -ne $null -and "$($iopvRow.f441)" -ne '-') {
+
+                $d | Add-Member -NotePropertyName 'iopv' -NotePropertyValue ([double]$iopvRow.f441) -Force
+
+            }
+
+        } catch {}
+
+    }
+
     $d | Add-Member -NotePropertyName 'date' -NotePropertyValue (Get-Date).ToString('yyyy-MM-dd') -Force
 
     $d | Add-Member -NotePropertyName 'fetched_at' -NotePropertyValue (Get-Date).ToString('yyyy-MM-dd HH:mm:ss') -Force
@@ -1760,6 +1858,8 @@ function Get-DepthSkeleton($row) {
         change     = $row.f4
 
         pct_chg    = $row.f3
+
+        iopv       = $row.f441
 
         asks       = $pairs
 
@@ -2485,7 +2585,9 @@ function Fetch-Json($url, $timeout = 15, $retries = 1) {
 
         try {
 
-            return Invoke-RestMethod -Uri $url -TimeoutSec $timeout -UseBasicParsing -Headers $headers -DisableKeepAlive
+            $response = Invoke-WebRequest -Uri $url -TimeoutSec $timeout -UseBasicParsing -Headers $headers -DisableKeepAlive
+
+            return [Text.Encoding]::UTF8.GetString($response.RawContentStream.ToArray()) | ConvertFrom-Json
 
         } catch {
 
@@ -2937,7 +3039,7 @@ function Print-StockRowAt($r, $j, $stealth, $hasCursor, [ref]$frameLines) {
 
     if ($stealth) {
 
-        $cursor = if (Test-QuoteStale $r) { '!' } elseif ($hasCursor) { '>' } else { ' ' }
+        $cursor = if ($hasCursor) { '>' } elseif (Test-QuoteStale $r) { '!' } else { ' ' }
 
         $digits = if (Test-IsETF $r) { 3 } else { 2 }
 
@@ -2969,7 +3071,7 @@ function Print-StockRowAt($r, $j, $stealth, $hasCursor, [ref]$frameLines) {
 
         $bg = if ($j % 2 -eq 0) { 'Black' } else { 'DarkGray' }
 
-        $cursor = if (Test-QuoteStale $r) { '!' } elseif ($hasCursor) { '>' } else { ' ' }
+        $cursor = if ($hasCursor) { '>' } elseif (Test-QuoteStale $r) { '!' } else { ' ' }
 
         $digits = if (Test-IsETF $r) { 3 } else { 2 }
 
@@ -3125,7 +3227,7 @@ function Update-Cursor($oldIndex, $newIndex, $rows, $stealth) {
 
             [Console]::ForegroundColor = $fg
 
-            $ch = if (Test-QuoteStale $rows[$idx]) { '!' } elseif ($idx -eq $newIndex) { '>' } else { ' ' }
+            $ch = if ($idx -eq $newIndex) { '>' } elseif (Test-QuoteStale $rows[$idx]) { '!' } else { ' ' }
 
             [Console]::Write($ch)
 
@@ -3739,13 +3841,11 @@ function Print-Quotes($stockRows, $indexRows, $showIndex, $stealth, $cursorIndex
 
     $now = if ($script:lastQuoteSuccess -ne $null) { $script:lastQuoteSuccess.ToString('HH:mm:ss') } else { '--:--:--' }
 
-    $state = if ($script:quoteStatus) { ' | ' + $script:quoteStatus } else { '' }
-
     if ($stealth) {
 
         $frameLines = @()
 
-        $frameLines += "System Monitor  |  Data: $now (Refresh: ${interval}s)$state"
+        $frameLines += "System Monitor  |  Data: $now (Refresh: ${interval}s)"
 
         if ($stockRows.Count -gt 0) {
 
@@ -3777,11 +3877,13 @@ function Print-Quotes($stockRows, $indexRows, $showIndex, $stealth, $cursorIndex
 
         }
 
+        if ($script:quoteStatus) { $frameLines += $script:quoteStatus }
+
         Write-Frame $frameLines 'Gray'
 
     } else {
 
-        Write-Host "自选股行情 ($($stockRows.Count) 只)    行情时间: $now (${interval} 秒自动刷新)$state"
+        Write-Host "自选股行情 ($($stockRows.Count) 只)    行情时间: $now (${interval} 秒自动刷新)"
 
         if ($stockRows.Count -gt 0) {
 
@@ -3806,6 +3908,8 @@ function Print-Quotes($stockRows, $indexRows, $showIndex, $stealth, $cursorIndex
             Print-MarketTotal $marketInfo $stealth
 
         }
+
+        if ($script:quoteStatus) { Write-Host $script:quoteStatus }
 
     }
 
@@ -3940,13 +4044,62 @@ function Get-SealAmount($depth, $row) {
 }
 
 
+function Format-MaLines($mas, $digits, $maxWidth = 57) {
+
+    $maLabels = @('均', '5日', '10日', '20日', '30日', '120日', '250日')
+
+    $maVals = @((Format-Number $mas.ma5 $digits), (Format-Number $mas.ma10 $digits),
+        (Format-Number $mas.ma20 $digits), (Format-Number $mas.ma30 $digits),
+        (Format-Number $mas.ma120 $digits), (Format-Number $mas.ma250 $digits))
+
+    $colWidths = @(2)
+
+    for ($i = 1; $i -lt $maLabels.Count; $i++) {
+
+        $w = [math]::Max((Measure-DisplayWidth $maLabels[$i]), (Measure-DisplayWidth $maVals[$i - 1]))
+
+        $colWidths += $w
+
+    }
+
+    $contentWidth = 0
+
+    foreach ($w in $colWidths) { $contentWidth += $w }
+
+    $sep = 4
+
+    while ($sep -gt 1 -and $contentWidth + ($maLabels.Count - 1) * $sep -gt $maxWidth) { $sep-- }
+
+    $sepStr = ' ' * $sep
+
+    $maHeaderCells = @()
+
+    $maValueCells = @((Pad-Right '线' $colWidths[0]))
+
+    for ($i = 0; $i -lt $maLabels.Count; $i++) {
+
+        $maHeaderCells += (Pad-Right $maLabels[$i] $colWidths[$i])
+
+        if ($i -gt 0) { $maValueCells += (Pad-Left $maVals[$i - 1] $colWidths[$i]) }
+
+    }
+
+    $maHeader = $maHeaderCells -join $sepStr
+
+    $maValues = $maValueCells -join $sepStr
+
+    return @($maHeader, $maValues)
+
+}
+
+
 function Show-DepthView($row, $stealth) {
 
     $secid = "$($row.f13).$($row.f12)"
 
-    # 优先用缓存（当天磁盘/内存）或骨架立即渲染；网络获取放后台 job，数据回来后增量刷新
+    # 优先用 3 分钟内的缓存或骨架立即渲染；网络获取放后台 job，数据回来后增量刷新
 
-    $d = $script:depthCache[$secid]
+    $d = Get-FreshDepthCache $secid
 
     if ($d -eq $null) { $d = Get-DepthSkeleton $row }
 
@@ -4046,6 +4199,8 @@ function Show-DepthView($row, $stealth) {
 
         $leftLabels = @('均价', '昨收', '今开', '最高', '最低', '涨停', '跌停', '换手', '成交', '量比')
 
+        if (Test-IsETF $row) { $leftLabels += '溢价率' }
+
         $highPct = if ($d.high -ne $null -and $d.prev_close -ne $null -and $d.prev_close -ne 0) {
 
             $pct = [math]::Round(($d.high - $d.prev_close) / $d.prev_close * 100, 2)
@@ -4090,6 +4245,14 @@ function Show-DepthView($row, $stealth) {
 
         )
 
+        if (Test-IsETF $row) {
+
+            $iopv = if ($d.iopv -ne $null) { $d.iopv } else { $row.f441 }
+
+            $leftValues += (Format-EtfPremiumRate $d.price $iopv)
+
+        }
+
         # 右侧盘口
 
         $rightLines = @()
@@ -4098,11 +4261,11 @@ function Show-DepthView($row, $stealth) {
 
         for ($i = 4; $i -ge 0; $i--) {
 
-            $p = Format-Number $d.asks[$i][0] $digits
+            $p = Format-DepthNumber $d.asks[$i][0] $digits
 
-            $v = Format-Number $d.asks[$i][1] 0
+            $v = Format-DepthNumber $d.asks[$i][1] 0
 
-            if ($p -ne '-' -and $v -ne '-') { $hasDepth = $true }
+            if ($p -ne '' -and $v -ne '') { $hasDepth = $true }
 
             $rightLines += (Pad-Right "卖$($i + 1)" 4) + ' ' + (Pad-Left $p 10) + ' ' + (Pad-Left $v 12)
 
@@ -4112,101 +4275,57 @@ function Show-DepthView($row, $stealth) {
 
         for ($i = 0; $i -lt 5; $i++) {
 
-            $p = Format-Number $d.bids[$i][0] $digits
+            $p = Format-DepthNumber $d.bids[$i][0] $digits
 
-            $v = Format-Number $d.bids[$i][1] 0
+            $v = Format-DepthNumber $d.bids[$i][1] 0
 
-            if ($p -ne '-' -and $v -ne '-') { $hasDepth = $true }
+            if ($p -ne '' -and $v -ne '') { $hasDepth = $true }
 
             $rightLines += (Pad-Right "买$($i + 1)" 4) + ' ' + (Pad-Left $p 10) + ' ' + (Pad-Left $v 12)
 
         }
 
-        if (-not $hasDepth) {
+        $sealLabel = $null
 
-            $lines += [PSCustomObject]@{ Text = '  暂无盘口数据'; Color = 'DarkGray' }
+        $sealAmount = $null
 
-        } else {
+        if ($hasDepth) { $sealLabel, $sealAmount = Get-SealAmount $d $row }
 
-            $sealLabel, $sealAmount = Get-SealAmount $d $row
+        for ($i = 0; $i -lt $rightLines.Count; $i++) {
 
-            for ($i = 0; $i -lt $rightLines.Count; $i++) {
+            if ($i -lt $leftLabels.Count) {
 
-                if ($i -lt $leftLabels.Count) {
+                $left = (Pad-Right $leftLabels[$i] 6) + ' ' + (Pad-Right $leftValues[$i] 16)
 
-                    $left = (Pad-Right $leftLabels[$i] 6) + ' ' + (Pad-Right $leftValues[$i] 16)
+            } elseif ($sealLabel -and $sealAmount -ne $null -and $i -eq $leftLabels.Count) {
 
-                } elseif ($sealLabel -and $sealAmount -ne $null -and $i -eq $leftLabels.Count) {
+                $left = (Pad-Right $sealLabel 6) + ' ' + (Pad-Right ((Format-Yi $sealAmount) + '亿') 16)
 
-                    $left = (Pad-Right $sealLabel 6) + ' ' + (Pad-Right ((Format-Yi $sealAmount) + '亿') 16)
+            } else {
 
-                } else {
-
-                    $left = ' ' * 23
-
-                }
-
-                $lines += [PSCustomObject]@{ Text = ($left + '    ' + $rightLines[$i]); Color = $normalFg }
+                $left = ' ' * 23
 
             }
+
+            $lines += [PSCustomObject]@{ Text = ($left + '    ' + $rightLines[$i]); Color = $normalFg }
 
         }
 
         $lines += [PSCustomObject]@{ Text = $mainSep; Color = 'DarkGray' }
 
-        # 日均线（当天首次计算后放缓存，后续直接复用）
+        # 日均线固定占两行；缓存未就绪时保留标签与占位符，后台计算后只更新数值
 
         $mas = Get-DailyMAs $secid
 
-        if ($mas -ne $null) {
+        $maLines = @(Format-MaLines $mas $digits $mainSep.Length)
 
-            $maLabels = @('均线', '10日', '20日', '30日', '120日', '250日')
+        foreach ($maLine in $maLines) {
 
-            $maVals = @((Format-Number $mas.ma10 $digits), (Format-Number $mas.ma20 $digits), (Format-Number $mas.ma30 $digits), (Format-Number $mas.ma120 $digits), (Format-Number $mas.ma250 $digits))
-
-            $colWidth = 0
-
-            for ($i = 0; $i -lt $maLabels.Count; $i++) {
-
-                $w = Measure-DisplayWidth $maLabels[$i]
-
-                if ($i -gt 0) {
-
-                    $w = [math]::Max($w, (Measure-DisplayWidth $maVals[$i - 1]))
-
-                }
-
-                if ($w -gt $colWidth) { $colWidth = $w }
-
-            }
-
-            $maCells = @('') + $maVals
-
-            # 列内右对齐价格，列间距在不超过 53 字符虚线的前提下尽量拉开
-
-            $maxSep = 4
-
-            $sep = $maxSep
-
-            while ($sep -gt 1 -and ($maLabels.Count * $colWidth + ($maLabels.Count - 1) * $sep) -gt 53) {
-
-                $sep--
-
-            }
-
-            $sepStr = ' ' * $sep
-
-            $maHeader = ($maLabels | ForEach-Object { Pad-Right $_ $colWidth }) -join $sepStr
-
-            $maValues = ($maCells | ForEach-Object { Pad-Left $_ $colWidth }) -join $sepStr
-
-            $lines += [PSCustomObject]@{ Text = $maHeader; Color = $normalFg }
-
-            $lines += [PSCustomObject]@{ Text = $maValues; Color = $normalFg }
-
-            $lines += [PSCustomObject]@{ Text = $mainSep; Color = 'DarkGray' }
+            $lines += [PSCustomObject]@{ Text = $maLine; Color = $normalFg }
 
         }
+
+        $lines += [PSCustomObject]@{ Text = $mainSep; Color = 'DarkGray' }
 
         # PE / PB / 市值 / 流通（当天首次计算后放缓存，后续直接复用）
 
@@ -4404,7 +4523,7 @@ function Get-ButtonBarInfo($stealth, $depthMode = $false) {
 
             @{ Key='S'; Stealth='S mode'; Normal='S 切换' },
 
-            @{ Key='Esc'; Stealth='Esc exit'; Normal='Esc 退出' }
+            @{ Key='Esc'; Stealth='←/Esc exit'; Normal='←/Esc 退出' }
 
         )
 
@@ -4818,7 +4937,7 @@ if ($args -contains '--help' -or $args -contains '-h') {
 
     Write-Host "  Right      enter depth view (5-level bid/ask)"
 
-    Write-Host "  Esc        exit"
+    Write-Host "  Left/Esc   exit"
 
     Write-Host ""
 
@@ -5290,7 +5409,7 @@ try {
 
                             ([ConsoleKey]::Enter) { $action = if ($depthMode) { $null } else { 'DepthEnter' } }
 
-                            ([ConsoleKey]::LeftArrow) { $action = if ($depthMode) { 'DepthExit' } else { $null } }
+                            ([ConsoleKey]::LeftArrow) { $action = if ($depthMode) { 'DepthExit' } else { 'Exit' } }
 
                         }
 
@@ -5345,8 +5464,6 @@ try {
                             'Refresh' {
 
                                 if ($depthMode) {
-
-                                    $script:depthCache.Remove($script:depthSecid)
 
                                     if ($script:depthUpdateJob -ne $null) {
 
@@ -5494,7 +5611,13 @@ try {
 
                             'DepthExit' {
 
-                                if ($depthMode) { Exit-DepthMode }
+                                if ($depthMode) {
+
+                                    $cursorIndex = $script:depthStockIndex
+
+                                    Exit-DepthMode
+
+                                }
 
                                 break poll
 

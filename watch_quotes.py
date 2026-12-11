@@ -23,8 +23,8 @@ import traceback
 from quotes_core import (
     BASE_DIR, F_CODE, F_MARKET, F_NAME, F_PRICE, F_PCT_CHG, F_CHG,
     F_VOL, F_AMT, F_TURNOVER, F_VOL_RATIO, F_HIGH, F_LOW, F_OPEN, F_PREV_CLOSE,
-    F_TOTAL_CAP, F_FLOAT_CAP, F_PE, F_PB, F_LATEST_VOL,
-    search_secids, fetch_quote_rows, get_key, truncate_name, is_etf,
+    F_TOTAL_CAP, F_FLOAT_CAP, F_PE, F_PB, F_LATEST_VOL, F_IOPV,
+    search_secids, fetch_quote_rows, fetch_etf_iopv, get_key, truncate_name, is_etf,
     fmt_num, fmt_open_price, display_width, pad_center, pad_left, pad_right,
     print_indices, get_market_total_amounts, print_market_total, fetch_depth_data,
     warm_market_total_cache,
@@ -310,6 +310,7 @@ def _build_depth_skeleton(row):
         'turnover': _safe_float(row.get(F_TURNOVER)),
         'change': _safe_float(row.get(F_CHG)),
         'pct_chg': _safe_float(row.get(F_PCT_CHG)),
+        'iopv': _safe_float(row.get(F_IOPV)),
         'limit_up': None,
         'limit_down': None,
         'asks': [],
@@ -353,6 +354,28 @@ def _fmt_avg_price(row):
             return '-'
         digits = 3 if is_etf(row) else 2
         return fmt_num(amt / (vol * 100), digits=digits)
+    except (TypeError, ValueError):
+        return '-'
+
+
+def _fmt_etf_premium(row, price=None, iopv=None):
+    """ETF 溢价率 = (最新价 / IOPV - 1) × 100%。"""
+    if not is_etf(row):
+        return '-'
+    if price is None:
+        price = row.get(F_PRICE)
+    if iopv is None:
+        iopv = row.get(F_IOPV)
+    try:
+        price = float(price)
+        iopv = float(iopv)
+        if price <= 0 or iopv <= 0:
+            return '-'
+        premium = round((price / iopv - 1) * 100, 2)
+        if premium == 0:
+            premium = 0.0
+        sign = '+' if premium > 0 else ''
+        return f"{sign}{premium:.2f}%"
     except (TypeError, ValueError):
         return '-'
 
@@ -402,6 +425,10 @@ def print_depth(depth, row):
         _left_line_compact('成交', amount + '亿'),
         _left_line_compact('量比', vol_ratio),
     ]
+    if is_etf(row):
+        left_lines.append(_left_line_compact(
+            '溢价率', _fmt_etf_premium(row, depth.get('price'), depth.get('iopv'))
+        ))
 
     asks = depth.get('asks', [])
     bids = depth.get('bids', [])
@@ -583,6 +610,13 @@ def main():
             secid = _row_to_secid(row)
             try:
                 depth = fetch_depth_data(secid, retries=2)
+                if depth is not None and is_etf(row):
+                    try:
+                        iopv = fetch_etf_iopv(secid, retries=2)
+                        if iopv is not None:
+                            depth['iopv'] = iopv
+                    except Exception:
+                        pass
                 error = None
             except Exception as e:
                 depth = None
@@ -609,12 +643,12 @@ def main():
 
     clear_screen()
     try:
-        # 首次加载（后台获取，不阻塞按键，期间可 Esc 退出）
+        # 首次加载（后台获取，不阻塞按键，期间可 ←/Esc 退出）
         start_async_list_fetch()
         clear_screen()
         print("正在加载行情数据...")
         while not list_fetch_result['done']:
-            if wait_for_key_or_timeout(0.1) == 'ESC':
+            if wait_for_key_or_timeout(0.1) in ('ESC', 'LEFT'):
                 return
         err = apply_list_result()
         if err:
@@ -636,7 +670,7 @@ def main():
                         data_time=last_quote_success, status=list_status,
                     )
                     hint = sort_hint(sort_state)
-                    print(f"\n[↑↓ 选择  Enter/→ 盘口  R 刷新  C 涨跌幅  V 量比  Esc 退出] {hint}")
+                    print(f"\n[↑↓ 选择  Enter/→ 盘口  R 刷新  C 涨跌幅  V 量比  ←/Esc 退出] {hint}")
                 needs_redraw = False
 
             # 等待期间保持原帧，数据到达或状态变化后才重绘
@@ -667,8 +701,9 @@ def main():
                 continue
 
             # ── 按键处理 ──
-            if key == 'ESC':
+            if key in ('ESC', 'LEFT'):
                 if in_depth:
+                    selected_idx = depth_idx
                     in_depth = False
                     current_depth = None
                     current_depth_row = None
@@ -677,15 +712,6 @@ def main():
                     depth_fetch_generation += 1  # 让旧线程结果失效
                 else:
                     break
-
-            elif key == 'LEFT':
-                if in_depth:
-                    in_depth = False
-                    current_depth = None
-                    current_depth_row = None
-                    depth_rows = []
-                    depth_idx = 0
-                    depth_fetch_generation += 1
 
             elif key in ('r', 'R'):
                 if in_depth:

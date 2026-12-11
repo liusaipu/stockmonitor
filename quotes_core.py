@@ -39,6 +39,7 @@ F_FLOAT_CAP   = 'f21'  # 流通市值
 F_PE          = 'f9'   # 市盈率
 F_PB          = 'f23'  # 市净率
 F_LATEST_VOL  = 'f30'  # 现手（最近成交手）
+F_IOPV        = 'f441' # ETF IOPV 实时估值
 
 # ── 脚本所在目录 ────────────────────────────────────────────
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -126,7 +127,7 @@ def parse_sina_quote_response(text):
             market_num = '1'
 
         row = {F_CODE: code, F_MARKET: market_num, F_NAME: parts[0],
-               F_TURNOVER: '-', F_VOL_RATIO: '-'}
+               F_TURNOVER: '-', F_VOL_RATIO: '-', F_IOPV: '-'}
 
         if sina_code.startswith('s_'):
             # 指数
@@ -353,7 +354,7 @@ def fetch_quote_rows(secids):
             F_CODE, F_MARKET, F_NAME, F_PRICE, F_PCT_CHG, F_CHG,
             F_VOL, F_AMT, F_TURNOVER, F_VOL_RATIO, F_HIGH, F_LOW,
             F_OPEN, F_PREV_CLOSE, F_TOTAL_CAP, F_FLOAT_CAP, F_PE, F_PB,
-            F_LATEST_VOL
+            F_LATEST_VOL, F_IOPV
         ])
         secid_str = ','.join(secids)
         quote_url = (
@@ -377,6 +378,20 @@ def fetch_quote_rows(secids):
         log_message(f'Sina quote fetch failed: {e}')
 
     raise RuntimeError('所有行情数据源均不可用（东财、新浪）')
+
+
+def fetch_etf_iopv(secid, retries=1):
+    """获取 ETF 的 IOPV 实时估值；无有效数据时返回 None。"""
+    url = (
+        "https://push2.eastmoney.com/api/qt/ulist.np/get?"
+        f"fltt=2&invt=2&fields={F_IOPV}&secids={secid}"
+    )
+    data = fetch(url, timeout=10, retries=retries)
+    rows = data.get('data', {}).get('diff') or []
+    if not rows:
+        return None
+    value = _safe_float(rows[0].get(F_IOPV))
+    return value if value is not None and value > 0 else None
 
 
 def fmt_open_price(open_val, prev_close_val, digits=2):
