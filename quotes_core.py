@@ -11,13 +11,39 @@
   f17 = 今开         f18 = 昨收
 """
 
+import http.client
 import json
 import re
+import ssl
+import threading
 import time
 import unicodedata
 import urllib.request
 import urllib.parse
 import os
+
+
+def _build_ssl_context():
+    """构建带 CA 证书的 SSL 上下文。
+
+    macOS 上 python.org 版解释器自带 OpenSSL 但没有系统 CA 路径，
+    依次尝试：默认路径 -> certifi -> /etc/ssl/cert.pem。
+    """
+    ctx = ssl.create_default_context()
+    cafile = ctx.verify_mode is not None and ssl.get_default_verify_paths().cafile
+    if cafile and os.path.exists(cafile):
+        return ctx
+    try:
+        import certifi
+        return ssl.create_default_context(cafile=certifi.where())
+    except ImportError:
+        pass
+    if os.path.exists('/etc/ssl/cert.pem'):
+        return ssl.create_default_context(cafile='/etc/ssl/cert.pem')
+    return ctx
+
+
+_SSL_CONTEXT = _build_ssl_context()
 
 # ── 字段名常量 ──────────────────────────────────────────────
 F_PRICE       = 'f2'   # 最新价
@@ -41,9 +67,30 @@ F_PB          = 'f23'  # 市净率
 F_LATEST_VOL  = 'f30'  # 现手（最近成交手）
 F_IOPV        = 'f441' # ETF IOPV 实时估值
 
+# 东方财富 stock/get 接口的公开网页版 ut 参数
+EM_UT_TOKEN = 'fa5fd1943c7b386f172d5113dba1e33d'
+
+# 列表行情字段集合（与 watch_quotes.ps1 对齐；PE/PB 走独立缓存接口）
+FULL_FIELDS = [F_CODE, F_MARKET, F_NAME, F_PRICE, F_PCT_CHG, F_CHG,
+               F_VOL, F_AMT, F_TURNOVER, F_VOL_RATIO, F_HIGH, F_LOW,
+               F_OPEN, F_PREV_CLOSE, F_TOTAL_CAP, F_FLOAT_CAP,
+               F_LATEST_VOL, F_IOPV]
+STEALTH_FIELDS = [F_PRICE, F_PCT_CHG, F_CHG, F_AMT, F_TURNOVER, F_VOL_RATIO,
+                  F_CODE, F_MARKET, F_NAME, F_TOTAL_CAP, F_FLOAT_CAP,
+                  F_LATEST_VOL, F_IOPV]
+
+# 盘口缓存有效期（秒）
+DEPTH_CACHE_MAX_AGE = 180
+
 # ── 脚本所在目录 ────────────────────────────────────────────
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 SECID_CACHE_FILE = os.path.join(BASE_DIR, '.secids_cache.json')
+
+# ── 缓存文件 ────────────────────────────────────────────────
+HY_CACHE_FILE = os.path.join(BASE_DIR, '.hy_pct_cache.json')
+MA_CACHE_FILE = os.path.join(BASE_DIR, '.ma_cache.json')
+PEPB_CACHE_FILE = os.path.join(BASE_DIR, '.pepb_cache.json')
+DEPTH_CACHE_FILE = os.path.join(BASE_DIR, '.depth_cache.json')
 
 
 def log_message(message):
@@ -70,6 +117,67 @@ _RE_SH_INDEX      = re.compile(r'^000(001|688)$')
 _RE_SZ_BJ_INDEX   = re.compile(r'^(399|899|930)\d{3}$')
 
 
+# ── HTTP 长连接池（按线程隔离复用，减少 TCP/TLS 握手） ────────
+_http_pool = {}
+_http_pool_lock = threading.Lock()
+
+
+def _pool_get(scheme, host, timeout):
+    key = (scheme, host, threading.get_ident())
+    with _http_pool_lock:
+        if len(_http_pool) > 32:
+            # 清理已结束线程遗留的连接，避免句柄泄漏
+            alive = {t.ident for t in threading.enumerate()}
+            for k in [k for k in _http_pool if k[2] not in alive]:
+                _pool_drop_locked(k)
+        conn = _http_pool.get(key)
+        if conn is None:
+            if scheme == 'https':
+                conn = http.client.HTTPSConnection(
+                    host, timeout=timeout, context=_SSL_CONTEXT)
+            else:
+                conn = http.client.HTTPConnection(host, timeout=timeout)
+            _http_pool[key] = conn
+    if conn.sock is not None:
+        try:
+            conn.sock.settimeout(timeout)
+        except OSError:
+            pass
+    return conn
+
+
+def _pool_drop_locked(key):
+    conn = _http_pool.pop(key, None)
+    if conn is not None:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+def _http_get(url, timeout=15, headers=None):
+    """HTTP GET：默认走线程内长连接；配置代理时回退 urllib（支持代理环境）。"""
+    if urllib.request.getproxies():
+        req = urllib.request.Request(url, headers=headers or {})
+        with urllib.request.urlopen(req, timeout=timeout, context=_SSL_CONTEXT) as resp:
+            return resp.read()
+    parts = urllib.parse.urlsplit(url)
+    key = (parts.scheme, parts.netloc, threading.get_ident())
+    conn = _pool_get(parts.scheme, parts.netloc, timeout)
+    path = parts.path + ('?' + parts.query if parts.query else '')
+    try:
+        conn.request('GET', path, headers=headers or {})
+        resp = conn.getresponse()
+        body = resp.read()
+    except Exception:
+        with _http_pool_lock:
+            _pool_drop_locked(key)
+        raise
+    if resp.status >= 400:
+        raise RuntimeError(f'HTTP {resp.status}: {url}')
+    return body
+
+
 def fetch(url, timeout=15, retries=1, extra_headers=None):
     """HTTP GET 并解析 JSON，支持自动重试。"""
     last_err = None
@@ -80,9 +188,8 @@ def fetch(url, timeout=15, retries=1, extra_headers=None):
             }
             if extra_headers:
                 headers.update(extra_headers)
-            req = urllib.request.Request(url, headers=headers)
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                return json.loads(resp.read().decode('utf-8'))
+            body = _http_get(url, timeout=timeout, headers=headers)
+            return json.loads(body.decode('utf-8'))
         except Exception as e:
             last_err = e
             if i < retries - 1:
@@ -181,12 +288,10 @@ def fetch_quotes_sina(secids, retries=1):
     last_err = None
     for i in range(retries):
         try:
-            req = urllib.request.Request(url, headers={
-                'Referer': 'https://finance.sina.com.cn/'
-            })
-            with urllib.request.urlopen(req, timeout=15) as resp:
-                # 使用 gbk 解码（gb2312 的超集，更安全）
-                text = resp.read().decode('gbk', errors='replace')
+            body = _http_get(url, timeout=15,
+                             headers={'Referer': 'https://finance.sina.com.cn/'})
+            # 使用 gbk 解码（gb2312 的超集，更安全）
+            text = body.decode('gbk', errors='replace')
             return parse_sina_quote_response(text)
         except Exception as e:
             last_err = e
@@ -302,9 +407,14 @@ def search_secids(names, meta=None):
                 "https://searchapi.eastmoney.com/api/suggest/get?"
                 f"input={urllib.parse.quote(name)}&type=14&count=5"
             )
-            data = fetch(url, timeout=10)
+            try:
+                data = fetch(url, timeout=10)
+            except (ValueError, json.JSONDecodeError):
+                # 部分网络/客户端指纹下 https 会返回 JSONP 诱饵响应，回退到 http
+                data = fetch(url.replace('https://', 'http://', 1), timeout=10)
             items = data.get('QuotationCodeTable', {}).get('Data') or []
-            item = next((it for it in items if it.get('Name') == name), None)
+            item = next((it for it in items
+                         if it.get('Name') == name or it.get('Code') == name), None)
             if item is None:
                 log_message(f"security not matched exactly: {name}")
                 continue
@@ -339,39 +449,70 @@ def search_secids(names, meta=None):
     return secids
 
 
-def fetch_quote_rows(secids):
+# ── 东财接口熔断：连续失败后一段时间内直连新浪，冷却后半开探测 ──
+_EM_FAIL_THRESHOLD = 2
+_EM_COOLDOWN = 300.0
+_em_fail_count = 0
+_em_circuit_until = 0.0
+last_quote_source = 'eastmoney'  # 最近一次列表行情来源，供界面状态提示
+
+
+def _em_circuit_open():
+    return time.time() < _em_circuit_until
+
+
+def _em_record(ok):
+    global _em_fail_count, _em_circuit_until
+    if ok:
+        _em_fail_count = 0
+        return
+    _em_fail_count += 1
+    if _em_fail_count >= _EM_FAIL_THRESHOLD:
+        _em_fail_count = 0
+        _em_circuit_until = time.time() + _EM_COOLDOWN
+        log_message(f'eastmoney circuit open for {_EM_COOLDOWN:.0f}s, using Sina directly')
+
+
+def fetch_quote_rows(secids, stealth=False, timeout=15):
     """获取行情数据：主用东财 push2，失败自动降级到新浪。
+
+    Args:
+        secids: secid 列表
+        stealth: 隐蔽模式使用精简字段（与 ps1 的 STEALTH_FIELDS 一致）
+        timeout: 单次请求超时秒数
 
     Returns:
         list[dict]: 每只股票的行情字段，字段名见模块顶部常量
     """
+    global last_quote_source
     if not secids:
         return []
 
-    # 1) 主数据源：东方财富
-    try:
-        fields = ','.join([
-            F_CODE, F_MARKET, F_NAME, F_PRICE, F_PCT_CHG, F_CHG,
-            F_VOL, F_AMT, F_TURNOVER, F_VOL_RATIO, F_HIGH, F_LOW,
-            F_OPEN, F_PREV_CLOSE, F_TOTAL_CAP, F_FLOAT_CAP, F_PE, F_PB,
-            F_LATEST_VOL, F_IOPV
-        ])
-        secid_str = ','.join(secids)
-        quote_url = (
-            "https://push2.eastmoney.com/api/qt/ulist.np/get?"
-            f"fltt=2&invt=2&fields={fields}&secids={secid_str}"
-        )
-        qdata = fetch(quote_url, timeout=15, retries=2)
-        rows = qdata.get('data', {}).get('diff', [])
-        if rows:
-            return rows
-    except Exception as e:
-        log_message(f'EastMoney quote fetch failed: {e}')
+    # 1) 主数据源：东方财富（熔断打开时跳过，避免每轮硬吃超时）
+    if not _em_circuit_open():
+        try:
+            fields = ','.join(STEALTH_FIELDS if stealth else FULL_FIELDS)
+            secid_str = ','.join(secids)
+            quote_url = (
+                "https://push2.eastmoney.com/api/qt/ulist.np/get?"
+                f"fltt=2&invt=2&fields={fields}&secids={secid_str}"
+            )
+            qdata = fetch(quote_url, timeout=timeout, retries=2)
+            rows = qdata.get('data', {}).get('diff', [])
+            if rows:
+                _em_record(True)
+                last_quote_source = 'eastmoney'
+                return rows
+            _em_record(False)
+        except Exception as e:
+            _em_record(False)
+            log_message(f'EastMoney quote fetch failed: {e}')
 
     # 2) 兜底数据源：新浪财经
     try:
         rows = fetch_quotes_sina(secids, retries=2)
         if rows:
+            last_quote_source = 'sina'
             log_message(f'switched to Sina fallback ({len(rows)}/{len(secids)} symbols)')
             return rows
     except Exception as e:
@@ -411,197 +552,131 @@ def fmt_open_price(open_val, prev_close_val, digits=2):
     return price_str, ' '
 
 
-def fetch_depth_data(secid, retries=1):
-    """获取单只股票的五档买卖盘口数据。
+def _valid_depth_pairs(pairs):
+    return (isinstance(pairs, list) and len(pairs) == 5
+            and all(isinstance(p, (list, tuple)) and len(p) == 2 for p in pairs))
 
-    Args:
-        secid: 东方财富 secid，如 '1.600519'
-        retries: 重试次数
+
+def parse_sina_depth_response(text, sina_code, name=None):
+    """解析新浪盘口返回（五档 + 基础行情），与 ps1 Parse-SinaDepthResponse 对齐。"""
+    m = re.search(r'var hq_str_' + re.escape(sina_code) + r'="([^"]*)";', text)
+    if not m:
+        return None
+    content = m.group(1)
+    if not content:
+        return None
+    parts = content.split(',')
+    if len(parts) < 33:
+        return None
+
+    def _num(idx):
+        return _safe_float(parts[idx])
+
+    def _vol(idx):
+        # 新浪返回的委托量是股数，转成手数（1手=100股）
+        v = _num(idx)
+        return int(v / 100) if v is not None else None
+
+    price = _num(3)
+    prev = _num(2)
+    change = round(price - prev, 4) if price is not None and prev is not None else None
+    pct = round(change / prev * 100, 2) if change is not None and prev else None
+    vol_shares = _num(8)
+    volume = int(vol_shares // 100) if vol_shares is not None else None
+    return {
+        'name': name if name else parts[0],
+        'code': re.sub(r'^[a-z_]+', '', sina_code),
+        'price': price,
+        'prev_close': prev,
+        'open': _num(1),
+        'high': _num(4),
+        'low': _num(5),
+        'volume': volume,
+        'amount': _num(9),
+        'turnover': None,
+        'change': change,
+        'pct_chg': pct,
+        'asks': [(_num(21), _vol(20)), (_num(23), _vol(22)), (_num(25), _vol(24)),
+                 (_num(27), _vol(26)), (_num(29), _vol(28))],
+        'bids': [(_num(11), _vol(10)), (_num(13), _vol(12)), (_num(15), _vol(14)),
+                 (_num(17), _vol(16)), (_num(19), _vol(18))],
+    }
+
+
+def fetch_depth_data(secid, name=None, retries=2):
+    """获取盘口数据：新浪五档为主，东财逐笔成交与 ETF IOPV 补充。
 
     Returns:
         dict 或 None（获取失败时）。
         字段: name, code, price, prev_close, open, high, low,
-              volume, amount, turnover, change, pct_chg,
-              limit_up, limit_down,
-              asks: [(price, vol), ...] 卖1~卖5
-              bids: [(price, vol), ...] 买1~买5
+              volume(手), amount, turnover, change, pct_chg,
+              asks/bids: [(price, vol), ...] 五档，
+              last_trade_time/price/volume（有逐笔数据时），
+              iopv（ETF 时），date, fetched_at
     """
-    fields = (
-        'f43,f44,f45,f46,f47,f48,f57,f58,f60,f169,f170,f8,'
-        'f19,f20,f17,f18,f15,f16,f13,f14,f11,f12,'
-        'f39,f40,f37,f38,f35,f36,f33,f34,f31,f32,'
-        'f51,f52'
-    )
-    # Try main domain first, then numbered fallback servers
-    urls = [
-        f'https://push2.eastmoney.com/api/qt/stock/get?ut=fa5fd1943c7b386f172d5113dba1e33d&secid={secid}&fields={fields}',
-        f'https://1.push2.eastmoney.com/api/qt/stock/get?ut=fa5fd1943c7b386f172d5113dba1e33d&secid={secid}&fields={fields}',
-    ]
-
-    # Price-related fields that need /100 adjustment on numbered fallback servers
-    _price_fields = {
-        'f43', 'f44', 'f45', 'f46', 'f60', 'f169', 'f170',
-        'f19', 'f17', 'f15', 'f13', 'f11',
-        'f39', 'f37', 'f35', 'f33', 'f31',
-        'f51', 'f52',
-    }
-
+    sina_code = secid_to_sina_code(secid)
+    url = f'https://hq.sinajs.cn/list={sina_code}'
     headers = {
-        'Referer': 'https://quote.eastmoney.com/',
-        'Accept': 'application/json, text/javascript, */*; q=0.01',
-        'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+        'Referer': 'https://finance.sina.com.cn',
     }
-
+    depth = None
     last_err = None
-    for url_idx, url in enumerate(urls):
-        is_fallback = url_idx > 0
-        # For main domain, retry according to retries param;
-        # for fallback, just one shot per URL
-        max_tries = retries if not is_fallback else 1
-        for i in range(max_tries):
-            try:
-                data = fetch(url, timeout=10, extra_headers=headers)
-            except Exception as e:
-                last_err = e
-                if i < max_tries - 1:
-                    time.sleep(0.3 * (i + 1))
-                continue
-            d = data.get('data', {})
-            if not d:
-                last_err = RuntimeError('empty response data')
-                continue
+    for i in range(retries):
+        try:
+            body = _http_get(url, timeout=10, headers=headers)
+            text = body.decode('gbk', errors='replace')
+            depth = parse_sina_depth_response(text, sina_code, name)
+            break
+        except Exception as e:
+            last_err = e
+            if i < retries - 1:
+                time.sleep(0.3 * (i + 1))
+    if depth is None:
+        log_message(f'sina depth fetch failed for {secid}: {last_err}')
+        return None
 
-            def _float(key, default=None):
-                v = d.get(key, '')
-                try:
-                    val = float(v) if v not in (None, '', '-') else default
-                    # 东方财富 stock/get 接口的价格相关字段统一放大 100 倍
-                    if val is not None and key in _price_fields:
-                        val = val / 100.0
-                    return val
-                except (ValueError, TypeError):
-                    return default
-
-            def _int_from_float(key, default=None):
-                v = _float(key, default)
-                return int(v) if v is not None else default
-
-            # 五档 (price, volume) 对 —— 注意字段编号是递减的
-            asks = [
-                (_float('f39'), _int_from_float('f40')),
-                (_float('f37'), _int_from_float('f38')),
-                (_float('f35'), _int_from_float('f36')),
-                (_float('f33'), _int_from_float('f34')),
-                (_float('f31'), _int_from_float('f32')),
-            ]
-            bids = [
-                (_float('f19'), _int_from_float('f20')),
-                (_float('f17'), _int_from_float('f18')),
-                (_float('f15'), _int_from_float('f16')),
-                (_float('f13'), _int_from_float('f14')),
-                (_float('f11'), _int_from_float('f12')),
-            ]
-
-            return {
-                'name': d.get('f58', ''),
-                'code': d.get('f57', ''),
-                'price': _float('f43'),
-                'prev_close': _float('f60'),
-                'open': _float('f46'),
-                'high': _float('f44'),
-                'low': _float('f45'),
-                'volume': _float('f47'),
-                'amount': _float('f48'),
-                'turnover': _float('f8'),
-                'change': _float('f169'),
-                'pct_chg': _float('f170'),
-                'limit_up': _float('f51'),
-                'limit_down': _float('f52'),
-                'asks': asks,
-                'bids': bids,
-            }
-    if last_err:
-        log_message(f'EastMoney depth fetch failed: {last_err}, trying Sina fallback')
-
-    # ── 兜底：新浪财经 ──
+    # 东财逐笔成交（补充最新一笔，失败不影响主体）
     try:
-        sina_code = secid_to_sina_code(secid)
-        url = f'https://hq.sinajs.cn/list={sina_code}'
-        req = urllib.request.Request(url, headers={
-            'Referer': 'https://finance.sina.com.cn/',
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
+        detail_url = (
+            'https://push2.eastmoney.com/api/qt/stock/details/get?'
+            f'secid={secid}&fields1=f1,f2,f3,f4&fields2=f51,f52,f53,f54'
+        )
+        data = fetch(detail_url, timeout=10, retries=3, extra_headers={
+            'Referer': 'https://quote.eastmoney.com/',
+            'Accept': 'application/json, text/javascript, */*; q=0.01',
+            'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
         })
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            text = resp.read().decode('gbk', errors='replace')
-        m = re.search(r'var hq_str_' + re.escape(sina_code) + r'="([^"]*)";', text)
-        if m:
-            content = m.group(1)
-            if content:
-                parts = content.split(',')
-                if len(parts) >= 30:
-                    name = parts[0]
-                    code = sina_code[-6:] if len(sina_code) >= 6 else sina_code
-                    open_p = _safe_float(parts[1])
-                    prev_close = _safe_float(parts[2])
-                    price = _safe_float(parts[3])
-                    high = _safe_float(parts[4])
-                    low = _safe_float(parts[5])
-                    volume = _safe_float(parts[8]) / 100.0 if parts[8].isdigit() else None
-                    amount = _safe_float(parts[9])
-                    change = round(price - prev_close, 3) if price is not None and prev_close is not None else None
-                    pct_chg = round(change / prev_close * 100, 2) if change is not None and prev_close else None
-                    # 根据板块计算涨停跌停幅度
-                    limit_ratio = _limit_ratio_for_code(code, name)
-                    limit_up = round(prev_close * (1 + limit_ratio), 2) if prev_close is not None else None
-                    limit_down = round(prev_close * (1 - limit_ratio), 2) if prev_close is not None else None
-                    bids = [
-                        (_safe_float(parts[11]), _safe_lot(parts[10])),
-                        (_safe_float(parts[13]), _safe_lot(parts[12])),
-                        (_safe_float(parts[15]), _safe_lot(parts[14])),
-                        (_safe_float(parts[17]), _safe_lot(parts[16])),
-                        (_safe_float(parts[19]), _safe_lot(parts[18])),
-                    ]
-                    asks = [
-                        (_safe_float(parts[21]), _safe_lot(parts[20])),
-                        (_safe_float(parts[23]), _safe_lot(parts[22])),
-                        (_safe_float(parts[25]), _safe_lot(parts[24])),
-                        (_safe_float(parts[27]), _safe_lot(parts[26])),
-                        (_safe_float(parts[29]), _safe_lot(parts[28])),
-                    ]
-                    return {
-                        'name': name,
-                        'code': code,
-                        'price': price,
-                        'prev_close': prev_close,
-                        'open': open_p,
-                        'high': high,
-                        'low': low,
-                        'volume': volume,
-                        'amount': amount,
-                        'turnover': None,
-                        'change': change,
-                        'pct_chg': pct_chg,
-                        'limit_up': limit_up,
-                        'limit_down': limit_down,
-                        'asks': asks,
-                        'bids': bids,
-                    }
-    except Exception as e:
-        log_message(f'Sina depth fallback failed: {e}')
+        details = (data.get('data') or {}).get('details') or []
+        if details:
+            last = details[-1].split(',')
+            if len(last) >= 3:
+                depth['last_trade_time'] = last[0]
+                depth['last_trade_price'] = _safe_float(last[1])
+                try:
+                    depth['last_trade_volume'] = int(float(last[2]))
+                except (TypeError, ValueError):
+                    pass
+    except Exception:
+        pass
 
-    return None
+    # ETF 的 IOPV 实时估值
+    if name and 'ETF' in str(name).upper():
+        try:
+            iopv = fetch_etf_iopv(secid, retries=2)
+            if iopv is not None:
+                depth['iopv'] = iopv
+        except Exception:
+            pass
+
+    depth['date'] = time.strftime('%Y-%m-%d')
+    depth['fetched_at'] = time.strftime('%Y-%m-%d %H:%M:%S')
+    return depth
 
 
 def _safe_float(v):
     try:
         return float(v)
-    except (TypeError, ValueError):
-        return None
-
-
-def _safe_lot(v):
-    try:
-        return int(float(v)) // 100
     except (TypeError, ValueError):
         return None
 
@@ -617,6 +692,170 @@ def _limit_ratio_for_code(code, name=''):
     if code.startswith('8') or code.startswith('4'):
         return 0.30
     return 0.10
+
+
+# ── 通用 JSON 缓存读写 ──────────────────────────────────────
+def load_json_cache(path):
+    """读取 JSON 缓存文件；文件缺失或损坏时返回空 dict。"""
+    try:
+        with open(path, 'r', encoding='utf-8') as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_json_cache(path, data, label='cache'):
+    """原子保存 JSON 缓存，避免中断留下半个文件。"""
+    temp_path = path + '.tmp'
+    try:
+        with open(temp_path, 'w', encoding='utf-8') as f:
+            json.dump(data, f, ensure_ascii=False)
+        os.replace(temp_path, path)
+    except OSError as e:
+        log_message(f'{label} cache save failed: {e}')
+
+
+# ── 盘口缓存（3 分钟有效） ─────────────────────────────────
+_depth_cache = None
+
+
+def get_depth_cache():
+    """获取全局盘口缓存（首次调用时从磁盘加载）。"""
+    global _depth_cache
+    if _depth_cache is None:
+        _depth_cache = load_json_cache(DEPTH_CACHE_FILE)
+    return _depth_cache
+
+
+def save_depth_cache():
+    if _depth_cache is not None:
+        save_json_cache(DEPTH_CACHE_FILE, _depth_cache, 'depth')
+
+
+def get_fresh_depth_cache(secid):
+    """返回有效期内且结构完整的盘口缓存，否则 None。"""
+    import datetime
+    d = get_depth_cache().get(secid)
+    if not isinstance(d, dict):
+        return None
+    if not _valid_depth_pairs(d.get('asks')) or not _valid_depth_pairs(d.get('bids')):
+        return None
+    try:
+        fetched_at = datetime.datetime.strptime(
+            str(d.get('fetched_at')), '%Y-%m-%d %H:%M:%S')
+    except Exception:
+        return None
+    age = (datetime.datetime.now() - fetched_at).total_seconds()
+    if age < 0 or age > DEPTH_CACHE_MAX_AGE:
+        return None
+    return d
+
+
+def clear_stale_depth_cache():
+    """清除结构无效或超过 3 分钟的盘口缓存。"""
+    cache = get_depth_cache()
+    for k in [k for k in cache if get_fresh_depth_cache(k) is None]:
+        cache.pop(k, None)
+
+
+# ── 日均线 / 半年涨跌 / PE-PB 计算 ─────────────────────────
+MA_PERIODS = (5, 10, 20, 30, 120, 250)
+
+
+def fetch_daily_klines(secid, limit=300):
+    """获取日线 (日期, 收盘价) 序列，供日均线与半年涨跌共用。"""
+    url = (
+        'https://push2his.eastmoney.com/api/qt/stock/kline/get?'
+        f'secid={secid}&fields1=f1,f2,f3,f4,f5,f6,f7,f8,f9,f10,f11,f12,f13&'
+        'fields2=f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61&'
+        f'klt=101&fqt=0&end=20500101&lmt={limit}'
+    )
+    try:
+        data = fetch(url, timeout=15)
+        klines = (data.get('data') or {}).get('klines') or []
+        out = []
+        for k in klines:
+            parts = k.split(',')
+            if len(parts) >= 3:
+                out.append((parts[0], float(parts[2])))
+        return out
+    except Exception as e:
+        log_message(f'daily kline fetch failed for {secid}: {e}')
+        return []
+
+
+def compute_daily_mas(secid, klines=None):
+    """计算 5/10/20/30/120/250 日均线；数据不足 10 条时返回 None。"""
+    import datetime
+    if klines is None:
+        klines = fetch_daily_klines(secid, 300)
+    closes = [c for _, c in klines]
+    if len(closes) < 10:
+        return None
+    entry = {'date': datetime.date.today().strftime('%Y-%m-%d')}
+    for p in MA_PERIODS:
+        if len(closes) >= p:
+            entry[f'ma{p}'] = round(sum(closes[-p:]) / p, 2)
+    return entry
+
+
+def _add_months(d, months):
+    """日期按月偏移（月末自动回退），等价于 .NET AddMonths。"""
+    import calendar
+    import datetime
+    m = d.month - 1 + months
+    y = d.year + m // 12
+    m = m % 12 + 1
+    day = min(d.day, calendar.monthrange(y, m)[1])
+    return datetime.date(y, m, day)
+
+
+def get_half_year_pct(secid, klines=None):
+    """半年涨跌幅(%)：最新收盘相对 6 个月前之后首个交易日收盘。失败返回 None。"""
+    import datetime
+    if klines is None:
+        # 6 个月约 125 个交易日，140 根留有余量
+        klines = fetch_daily_klines(secid, 140)
+    if not klines:
+        return None
+    try:
+        latest_date = datetime.datetime.strptime(klines[-1][0], '%Y-%m-%d').date()
+        target_date = _add_months(latest_date, -6)
+        target_price = None
+        for date_str, close in klines:
+            d = datetime.datetime.strptime(date_str, '%Y-%m-%d').date()
+            if d >= target_date:
+                target_price = close
+                break
+        if not target_price:
+            return None
+        current = klines[-1][1]
+        return round((current - target_price) / target_price * 100, 2)
+    except Exception:
+        return None
+
+
+def fetch_pepb_batch(secids):
+    """批量获取 PE/PB（一次 ulist 请求），返回 {secid: {'pe','pb'}}。"""
+    if not secids:
+        return {}
+    url = (
+        'https://push2.eastmoney.com/api/qt/ulist.np/get?'
+        f'fltt=2&invt=2&fields=f9,f23,f12,f13&secids={",".join(secids)}'
+    )
+    result = {}
+    try:
+        data = fetch(url, timeout=15)
+        for row in (data.get('data') or {}).get('diff') or []:
+            secid = f"{row.get('f13')}.{row.get('f12')}"
+            pe = _safe_float(row.get('f9'))
+            pb = _safe_float(row.get('f23'))
+            if pe is not None and pb is not None:
+                result[secid] = {'pe': round(pe, 2), 'pb': round(pb, 2)}
+    except Exception as e:
+        log_message(f'PE/PB batch fetch failed: {e}')
+    return result
 
 
 def get_key(timeout=0.1):
@@ -640,7 +879,8 @@ def get_key(timeout=0.1):
         ch = msvcrt.getch()
         if ch in (b'\xe0', b'\x00'):
             ch2 = msvcrt.getch()
-            _arrow = {b'H': 'UP', b'P': 'DOWN', b'K': 'LEFT', b'M': 'RIGHT'}
+            _arrow = {b'H': 'UP', b'P': 'DOWN', b'K': 'LEFT', b'M': 'RIGHT',
+                      b'C': 'F9'}
             return _arrow.get(ch2)
         if ch == b'\r':
             return 'ENTER'
@@ -661,22 +901,43 @@ def get_key(timeout=0.1):
         old = termios.tcgetattr(fd)
         try:
             tty.setraw(fd)
-            r, _, _ = select.select([sys.stdin], [], [], timeout)
+            # 注意：必须用 os.read 直接读 fd。sys.stdin.read 经过缓冲区，
+            # 会把 ESC 序列的后续字节（如 [B）预先吞掉，方向键被误判成 Esc。
+            r, _, _ = select.select([fd], [], [], timeout)
             if not r:
                 return None
-            ch = sys.stdin.read(1)
-            if ch == '\x1b':
-                r2, _, _ = select.select([sys.stdin], [], [], 0.05)
+            ch = os.read(fd, 1)
+            if ch == b'\x1b':
+                r2, _, _ = select.select([fd], [], [], 0.05)
                 if r2:
-                    ch2 = sys.stdin.read(1)
-                    if ch2 == '[':
-                        ch3 = sys.stdin.read(1)
-                        _arrow = {'A': 'UP', 'B': 'DOWN', 'C': 'RIGHT', 'D': 'LEFT'}
-                        return _arrow.get(ch3)
+                    ch2 = os.read(fd, 1)
+                    if ch2 == b'[':
+                        r3, _, _ = select.select([fd], [], [], 0.05)
+                        if not r3:
+                            return 'ESC'
+                        ch3 = os.read(fd, 1)
+                        _arrow = {b'A': 'UP', b'B': 'DOWN', b'C': 'RIGHT', b'D': 'LEFT'}
+                        if ch3 in _arrow:
+                            return _arrow[ch3]
+                        if ch3 == b'2':
+                            # F9: ESC [ 2 0 ~
+                            rest = b''
+                            for _ in range(2):
+                                r4, _, _ = select.select([fd], [], [], 0.05)
+                                if not r4:
+                                    break
+                                rest += os.read(fd, 1)
+                            if rest == b'0~':
+                                return 'F9'
+                        return None
                 return 'ESC'
-            if ch in ('\r', '\n'):
+            if ch in (b'\r', b'\n'):
                 return 'ENTER'
-            return ch if len(ch) == 1 else None
+            try:
+                decoded = ch.decode('utf-8', errors='replace')
+                return decoded if len(decoded) == 1 else None
+            except Exception:
+                return None
         finally:
             termios.tcsetattr(fd, termios.TCSADRAIN, old)
 
@@ -851,26 +1112,41 @@ def get_market_total_amounts(index_rows):
     }
 
 
-def print_market_total(info, table_width=113):
-    """在指数方块下方打印三市成交总额与量比。"""
+def build_market_total_line(info, stealth=False, table_width=114):
+    """构造三市成交总额/量比行；数据不足时返回 None。"""
     if not info or info.get('total_yi') is None or info.get('ratio') is None:
-        return
-    line = f"三市总额/量比 {info['total_yi']} / {info['ratio']}"
-    print(pad_right(line, table_width))
+        return None
+    label = '三市总额/量比 '
+    amount_str = str(info['total_yi'])
+    value = f"{amount_str} / {info['ratio']}"
+    if stealth:
+        # 与 stealth 指数行 "change / pct%" 的斜杠对齐（0-based 显示列 32）
+        spaces = 32 - display_width(label) - display_width(amount_str)
+        line = label + ' ' * max(0, spaces) + value
+    else:
+        line = label + value
+    return pad_right(line, table_width)
 
 
-def print_indices(rows, table_width=113):
-    """以方块形式打印指数行情。"""
-    print('-' * table_width)
+def print_market_total(info, table_width=114):
+    """在指数方块下方打印三市成交总额与量比。"""
+    line = build_market_total_line(info, table_width=table_width)
+    if line:
+        print(line)
+
+
+def build_index_lines(rows, table_width=114):
+    """构造指数行情方块行（与 ps1 Print-IndexRows 普通模式一致）。"""
+    lines = ['-' * table_width]
 
     per_row = 5
-    sep = ' │ '
+    sep = ' | '
     sep_w = display_width(sep)
 
     boxes = []
     min_box_w = 0
     for r in rows:
-        name = r.get(F_NAME, '')
+        name = truncate_name(r.get(F_NAME, ''))
         price = fmt_num(r.get(F_PRICE))
         change = fmt_num(r.get(F_CHG))
         pct = fmt_num(r.get(F_PCT_CHG))
@@ -887,15 +1163,11 @@ def print_indices(rows, table_width=113):
         box_w = min_box_w
 
     def fmt_top(name, price):
-        pad = box_w - display_width(name) - display_width(price)
-        if pad < 0:
-            pad = 0
+        pad = max(0, box_w - display_width(name) - display_width(price))
         return name + ' ' * pad + price
 
     def fmt_bottom(right2):
-        pad = box_w - display_width(right2)
-        if pad < 0:
-            pad = 0
+        pad = max(0, box_w - display_width(right2))
         return ' ' * pad + right2
 
     for i in range(0, len(boxes), per_row):
@@ -915,5 +1187,12 @@ def print_indices(rows, table_width=113):
         pad = table_width - display_width(line2)
         if pad > 0:
             line2 += ' ' * pad
-        print(line1)
-        print(line2)
+        lines.append(line1)
+        lines.append(line2)
+    return lines
+
+
+def print_indices(rows, table_width=114):
+    """以方块形式打印指数行情。"""
+    for line in build_index_lines(rows, table_width):
+        print(line)

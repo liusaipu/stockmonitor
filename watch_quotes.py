@@ -1,186 +1,659 @@
 """
-股票行情监视器（Python 版）
+股票行情监视器（Python 版，与 watch_quotes.ps1 功能一致）
+
 用法:
-  python watch_quotes.py [刷新秒数] [--index on|off] [--once] [-h]
+  python watch_quotes.py [刷新秒数] [--index on|off] [--stealth on|off] [--hy on|off] [--once]
 
 快捷键:
-  ↑/↓      移动光标选择股票
-  Enter/→  查看选中股票的盘口详情
+  ↑/↓      移动光标（盘口页：切换上/下一只）
+  Enter/→  查看选中股票的盘口详情（五档买卖）
   R        立即刷新
   C        按涨跌幅排序（第一次高到低，第二次恢复原顺序）
   V        按量比排序（第一次高到低，第二次恢复原顺序）
-  ←/Esc    返回或退出
+  B / F9   老板键：伪装 npm 构建日志
+  S        切换办公模式（灰白隐蔽）/ 家庭模式（中文红绿）
+  ←/Esc    返回列表或退出
   Ctrl+C   强制退出
 """
 
 import json
 import os
+import shutil
 import sys
 import threading
 import time
 import traceback
 
+import quotes_core as qc
 from quotes_core import (
-    BASE_DIR, F_CODE, F_MARKET, F_NAME, F_PRICE, F_PCT_CHG, F_CHG,
+    BASE_DIR,
+    F_CODE, F_MARKET, F_NAME, F_PRICE, F_PCT_CHG, F_CHG,
     F_VOL, F_AMT, F_TURNOVER, F_VOL_RATIO, F_HIGH, F_LOW, F_OPEN, F_PREV_CLOSE,
-    F_TOTAL_CAP, F_FLOAT_CAP, F_PE, F_PB, F_LATEST_VOL, F_IOPV,
-    search_secids, fetch_quote_rows, fetch_etf_iopv, get_key, truncate_name, is_etf,
-    fmt_num, fmt_open_price, display_width, pad_center, pad_left, pad_right,
-    print_indices, get_market_total_amounts, print_market_total, fetch_depth_data,
-    warm_market_total_cache,
+    F_TOTAL_CAP, F_FLOAT_CAP, F_LATEST_VOL, F_IOPV,
+    MA_CACHE_FILE, PEPB_CACHE_FILE, HY_CACHE_FILE,
+    search_secids, fetch_quote_rows, fetch_depth_data,
+    get_key, truncate_name, is_etf, fmt_num, fmt_open_price,
+    display_width, pad_left, pad_right,
+    build_index_lines, build_market_total_line,
+    get_market_total_amounts, warm_market_total_cache,
+    load_json_cache, save_json_cache,
+    compute_daily_mas, get_half_year_pct, fetch_pepb_batch, fetch_daily_klines,
+    get_depth_cache, save_depth_cache, get_fresh_depth_cache,
+    clear_stale_depth_cache, _limit_ratio_for_code, _safe_float,
 )
+
+# ── 表格宽度常量（与 ps1 一致） ─────────────────────────────
+STEALTH_TABLE_WIDTH = 64
+NORMAL_TABLE_WIDTH = 114
+
+# ── ANSI 颜色 ───────────────────────────────────────────────
+# 正文不写颜色码，跟随终端默认前景色，深色/浅色主题都正常；
+# 分隔线与状态用"暗化"，按钮栏用反色（自动适配主题），涨跌用标准红绿。
+RESET = '\x1b[0m'
+GRAY = ''
+DARK = '\x1b[2m'
+WHITE = ''
+RED = '\x1b[31m'
+GREEN = '\x1b[32m'
+BG_EVEN = ''
+BG_ODD = ''
+_BG_ODD_DARK = '\x1b[48;5;240m'   # 深色终端：纯灰带（#585858，不随主题变色）
+_BG_ODD_LIGHT = '\x1b[48;5;254m'  # 浅色终端：浅灰带
+
+# ── 全局状态（对应 ps1 的 $script: 变量） ───────────────────
+interval = 15
+show_index = False
+stealth = True
+fetch_hy = False
+
+stock_secids = []
+index_secids = []
+stock_quote_cache = {}     # secid -> row（展示层缓存，合并缺失字段）
+index_quote_cache = {}
+quote_success_times = {}   # secid -> 最近成功取数时间戳
+last_quote_success = None  # time.struct_time
+quote_status = ''
+quote_requested_count = 0
+
+chunk_size = 0
+chunk_index = 0
+chunk_interval = 0.0
+next_chunk_time = 0.0
+
+hy_cache = {}              # secid -> {pct, date}
+hy_start_interval = 0
+next_hy_start_time = 0.0
+ma_cache = {}              # secid -> {date, ma5, ...}
+pepb_cache = {}            # secid -> {date, pe, pb}
+
+has_console = False
+last_frame = None          # [(text, style), ...] 上一帧，用于差异重绘
+last_win_size = (0, 0)
+
+
+# ════════════════════════════════════════════════════════════
+# 终端与帧渲染
+# ════════════════════════════════════════════════════════════
+
+def _enable_ansi_windows():
+    if os.name != 'nt':
+        return
+    try:
+        import ctypes
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.GetStdHandle(-11)  # STD_OUTPUT_HANDLE
+        mode = ctypes.c_ulong()
+        if kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
+            kernel32.SetConsoleMode(handle, mode.value | 0x0004)  # ENABLE_VIRTUAL_TERMINAL_PROCESSING
+    except Exception:
+        pass
+
+
+def set_title(title):
+    try:
+        if os.name == 'nt':
+            import ctypes
+            ctypes.windll.kernel32.SetConsoleTitleW(str(title))
+        else:
+            sys.stdout.write(f'\x1b]0;{title}\x07')
+            sys.stdout.flush()
+    except Exception:
+        pass
+
+
+def _query_terminal_bg():
+    """通过 OSC 11 查询终端背景色，返回 (r, g, b)（0-255），失败返回 None。"""
+    if os.name == 'nt':
+        return None
+    import re
+    import select
+    import termios
+    import tty
+
+    fd = sys.stdin.fileno()
+    old = termios.tcgetattr(fd)
+    try:
+        tty.setraw(fd)
+        sys.stdout.write('\x1b]11;?\x1b\\')
+        sys.stdout.flush()
+        resp = b''
+        while len(resp) <= 64:
+            r, _, _ = select.select([fd], [], [], 0.15)
+            if not r:
+                return None
+            chunk = os.read(fd, 1)
+            if not chunk:
+                return None
+            resp += chunk
+            if chunk == b'\x07' or resp.endswith(b'\x1b\\'):
+                break
+    except Exception:
+        return None
+    finally:
+        # 排掉迟到的应答残留，避免被按键循环误读成输入
+        termios.tcflush(fd, termios.TCIFLUSH)
+        termios.tcsetattr(fd, termios.TCSADRAIN, old)
+    m = re.search(rb'rgb:([0-9a-fA-F]+)/([0-9a-fA-F]+)/([0-9a-fA-F]+)', resp)
+    if not m:
+        return None
+    return tuple(int(g, 16) * 255 // (16 ** len(g) - 1) for g in m.groups())
+
+
+def _init_row_bg():
+    """按终端背景明暗设置隔行带色：深色终端深灰带，浅色终端浅灰带。"""
+    global BG_ODD
+    if not has_console:
+        return
+    bg = _query_terminal_bg()
+    if bg is None:
+        BG_ODD = _BG_ODD_DARK
+        return
+    r, g, b = bg
+    luminance = 0.2126 * r + 0.7152 * g + 0.0722 * b
+    BG_ODD = _BG_ODD_DARK if luminance < 128 else _BG_ODD_LIGHT
+
+
+def _truncate_to_width(s, max_width):
+    return truncate_name(s, max_width)
+
+
+def render_frame(frame):
+    """整帧差异重绘：只重写内容变化的行，减少闪烁（对应 ps1 Write-Frame）。"""
+    global last_frame
+    if not has_console:
+        for text, _style in frame:
+            print(text)
+        return
+    width = shutil.get_terminal_size().columns
+    limit = max(10, width - 1)
+    padded = []
+    for text, style in frame:
+        t = _truncate_to_width(text, limit)
+        w = display_width(t)
+        if w < limit:
+            t += ' ' * (limit - w)
+        padded.append((t, style))
+    out = []
+    if last_frame is None or len(last_frame) != len(padded):
+        out.append('\x1b[H')
+        for i, (t, s) in enumerate(padded):
+            out.append(f'\x1b[{i + 1};1H{s}{t}{RESET}')
+        out.append('\x1b[J')  # 清掉下方旧帧残留
+    else:
+        for i, ((t, s), (pt, ps)) in enumerate(zip(padded, last_frame)):
+            if t != pt or s != ps:
+                out.append(f'\x1b[{i + 1};1H{s}{t}{RESET}')
+    last_frame = padded
+    sys.stdout.write(''.join(out))
+    sys.stdout.flush()
+
+
+def force_redraw():
+    global last_frame
+    last_frame = None
 
 
 def clear_screen():
-    os.system('cls' if os.name == 'nt' else 'clear')
-
-
-def get_quotes():
-    wl_path = os.path.join(BASE_DIR, 'watchlist.json')
-    with open(wl_path, 'r', encoding='utf-8') as f:
-        wl = json.load(f)
-    stocks = wl.get('stocks', [])
-    indices = wl.get('indices', [])
-
-    stock_secids = search_secids(stocks)
-    index_secids = search_secids(indices)
-
-    if not stock_secids and not index_secids:
-        return None, None, None, '没有可查询的股票或指数'
-
-    try:
-        stock_rows = fetch_quote_rows(stock_secids)
-        index_rows = fetch_quote_rows(index_secids)
-    except Exception as e:
-        return [], [], None, f'行情获取失败: {e}'
-    return stock_rows, index_rows, None, None
-
-
-def _fmt_row(r):
-    """格式化单个股票行为字符串。"""
-    code = r.get(F_CODE, '')
-    name = truncate_name(r.get(F_NAME, ''))
-    market = '深A' if str(r.get(F_MARKET, '')) == '0' else '沪A'
-    price_digits = 3 if is_etf(r) else 2
-    price = fmt_num(r.get(F_PRICE), digits=price_digits)
-    prev_close = fmt_num(r.get(F_PREV_CLOSE), digits=price_digits)
-    open_price, open_arrow = fmt_open_price(
-        r.get(F_OPEN), r.get(F_PREV_CLOSE), digits=price_digits
-    )
-    high = fmt_num(r.get(F_HIGH), digits=price_digits)
-    low = fmt_num(r.get(F_LOW), digits=price_digits)
-    change = fmt_num(r.get(F_CHG), digits=price_digits)
-    pct = fmt_num(r.get(F_PCT_CHG))
-    turnover = fmt_num(r.get(F_TURNOVER))
-    vr = fmt_num(r.get(F_VOL_RATIO))
-    vol = fmt_num(r.get(F_VOL), digits=0)
-    amt = fmt_num(r.get(F_AMT), divisor=100000000)
-    return (
-        f"{pad_right(name, 10)} {pad_right(code, 8)} {pad_right(market, 5)} "
-        f"{pad_left(price, 8)} {pad_left(prev_close, 8)} "
-        f"{pad_left(open_price, 8)}{open_arrow} {pad_left(high, 8)} {pad_left(low, 8)} "
-        f"{pad_left(change, 9)} {pad_left(pct + '%', 9)} {pad_left(turnover, 8)} "
-        f"{pad_left(vr, 8)} {pad_left(vol, 12)} {pad_left(amt, 9)}"
-    )
-
-
-def _numeric_key(v):
-    try:
-        return float(v)
-    except (TypeError, ValueError):
-        return None
-
-
-def apply_sort(rows, sort_state):
-    """按当前排序状态对行进行排序，不改变原始顺序。"""
-    if sort_state['c'] != 0:
-        field = F_PCT_CHG
-        reverse = sort_state['c'] == 1
-    elif sort_state['v'] != 0:
-        field = F_VOL_RATIO
-        reverse = sort_state['v'] == 1
+    if has_console:
+        sys.stdout.write('\x1b[2J\x1b[H')
+        sys.stdout.flush()
     else:
-        return rows
-
-    def key(r):
-        v = _numeric_key(r.get(field))
-        if v is None:
-            return float('-inf') if reverse else float('inf')
-        return v
-
-    return sorted(rows, key=key, reverse=reverse)
+        os.system('cls' if os.name == 'nt' else 'clear')
 
 
-def sort_hint(sort_state):
-    """返回当前排序状态提示文本。"""
-    parts = []
-    if sort_state['c'] == 1:
-        parts.append('C=涨跌幅↓')
-    elif sort_state['c'] == 2:
-        parts.append('C=涨跌幅↑')
-    if sort_state['v'] == 1:
-        parts.append('V=量比↓')
-    elif sort_state['v'] == 2:
-        parts.append('V=量比↑')
-    return ' '.join(parts)
+def check_window_resize():
+    """窗口尺寸变化时强制整帧重绘。"""
+    global last_win_size
+    if not has_console:
+        return False
+    size = shutil.get_terminal_size()
+    if size != last_win_size:
+        last_win_size = size
+        force_redraw()
+        return True
+    return False
 
 
-def print_stocks(rows, highlight_idx=-1):
-    """打印自选股列表，支持光标高亮。"""
-    header = (
-        f"{pad_right('名称', 10)} {pad_right('代码', 8)} {pad_right('市场', 5)} "
-        f"{pad_left('最新', 8)} {pad_left('昨收', 8)} {pad_left('今开', 9)} "
-        f"{pad_left('最高', 8)} {pad_left('最低', 8)} {pad_left('涨跌额', 9)} "
-        f"{pad_left('涨跌幅', 9)} {pad_left('换手%', 8)} {pad_left('量比', 8)} "
-        f"{pad_left('成交量(手)', 12)} {pad_left('成交亿', 9)}"
-    )
-    print('  ' + header)
-    print('-' * 134)
-    for i, r in enumerate(rows):
-        prefix = '> ' if i == highlight_idx else '  '
-        print(prefix + _fmt_row(r))
+# ════════════════════════════════════════════════════════════
+# 后台任务（对应 ps1 的 Start-Job / Complete-*）
+# ════════════════════════════════════════════════════════════
+
+class Job:
+    """单槽后台线程：完成前重复 start 返回 False。"""
+
+    def __init__(self):
+        self.thread = None
+        self.result = None
+
+    def running(self):
+        return self.thread is not None and self.thread.is_alive()
+
+    def start(self, fn):
+        if self.running():
+            return False
+        self.result = None
+
+        def run():
+            try:
+                self.result = fn()
+            except Exception:
+                self.result = None
+
+        self.thread = threading.Thread(target=run, daemon=True)
+        self.thread.start()
+        return True
+
+    def poll(self):
+        """返回 (finished, result)；结束后只返回一次。"""
+        if self.thread is None or self.thread.is_alive():
+            return False, None
+        self.thread = None
+        return True, self.result
 
 
-def print_quotes(stock_rows, index_rows, show_index=True, highlight_idx=-1, data_time=None, status=''):
-    now = data_time or time.strftime('%Y-%m-%d %H:%M:%S')
-    suffix = f'    {status}' if status else ''
-    print(f"自选股行情 ({len(stock_rows)} 只)    行情时间: {now}{suffix}")
-    if stock_rows:
-        print_stocks(stock_rows, highlight_idx=highlight_idx)
-    if show_index and index_rows:
-        print_indices(index_rows)
-        market_info = get_market_total_amounts(index_rows)
-        print_market_total(market_info)
+quote_job = Job()
+depth_job = Job()
+market_job = Job()
+hy_job = Job()
+pepb_job = Job()
+ma_job = Job()
+
+depth_job_secid = None
+depth_pending = None
+
+
+# ── 行情刷新 ────────────────────────────────────────────────
+
+def start_quote_update(secids, timeout=5):
+    global quote_requested_count, quote_status
+    if not secids or quote_job.running():
+        return False
+    quote_requested_count = len(secids)
+
+    def work():
+        try:
+            rows = fetch_quote_rows(secids, stealth=stealth, timeout=timeout)
+            return {'rows': rows, 'error': None}
+        except Exception as e:
+            return {'rows': None, 'error': str(e)}
+
+    if quote_job.start(work):
+        quote_status = 'refreshing'
+        return True
+    return False
+
+
+def _is_missing(v):
+    return v is None or v == '' or v == '-'
+
+
+def merge_row(old_row, new_row):
+    """合并新旧行情行：新值缺失（None/''/'-'）时保留旧值。"""
+    if old_row is None:
+        return dict(new_row)
+    merged = dict(old_row)
+    for k, v in new_row.items():
+        if not _is_missing(v):
+            merged[k] = v
+    return merged
+
+
+def row_secid(row):
+    return f"{row.get(F_MARKET)}.{row.get(F_CODE)}"
+
+
+def update_caches(rows):
+    index_set = set(index_secids)
+    now = time.time()
+    for r in rows:
+        secid = row_secid(r)
+        quote_success_times[secid] = now
+        if secid in index_set:
+            index_quote_cache[secid] = merge_row(index_quote_cache.get(secid), r)
+        else:
+            stock_quote_cache[secid] = merge_row(stock_quote_cache.get(secid), r)
+
+
+def complete_quote_update():
+    global last_quote_success, quote_status
+    done, result = quote_job.poll()
+    if not done:
+        return False
+    if result and result.get('rows'):
+        rows = result['rows']
+        update_caches(rows)
+        last_quote_success = time.localtime()
+        start_market_total_update()  # 内部按天/重试自控，代价极低
+        if len(rows) < quote_requested_count:
+            quote_status = 'partial data; missing symbols kept cached'
+        elif qc.last_quote_source == 'sina':
+            quote_status = 'eastmoney down; using sina feed'
+        else:
+            quote_status = ''
+        return True
+    quote_status = 'refresh failed; showing cached data'
+    return True
+
+
+def get_cached_rows(cache, secids):
+    """按 watchlist 业务顺序返回，避免 dict 打乱顺序。"""
+    return [cache[s] for s in secids if s in cache]
+
+
+def is_quote_stale(row):
+    """行情超过 max(90, interval*3) 秒未成功更新视为陈旧，行首显示 !。"""
+    success = quote_success_times.get(row_secid(row))
+    if success is None:
+        return True
+    limit = max(90, interval * 3)
+    return (time.time() - success) > limit
+
+
+# ── 盘口后台更新 ────────────────────────────────────────────
+
+DEPTH_FETCH_MIN_INTERVAL = 10    # 盘口取数节流（秒），与自动刷新节奏一致
+_DEPTH_CACHE_SAVE_INTERVAL = 30  # 盘口缓存落盘去抖（秒）
+_depth_fetch_started = {}        # secid -> 上次发起取数的时间
+_depth_cache_last_save = 0.0
+
+
+def start_depth_update(secid, name, force=False):
+    """启动盘口后台获取；任务忙且目标不同股票时记为 pending。
+
+    非 force 时按 DEPTH_FETCH_MIN_INTERVAL 节流：帧渲染频繁触发本函数，
+    不节流会形成背靠背连续取数（新浪/东财都容易被限流）。
+    切股靠 3 分钟盘口缓存即时显示，R 键用 force 立即刷新。
+    """
+    global depth_pending, depth_job_secid
+    if not secid:
+        return False
+    if depth_job.running():
+        if depth_job_secid != secid:
+            depth_pending = (secid, name)
+        return False
+    now = time.time()
+    if not force and now - _depth_fetch_started.get(secid, 0.0) < DEPTH_FETCH_MIN_INTERVAL:
+        return False
+    _depth_fetch_started[secid] = now
+    depth_pending = None
+    depth_job_secid = secid
+    return depth_job.start(lambda: fetch_depth_data(secid, name=name))
+
+
+def complete_depth_update():
+    global depth_job_secid, depth_pending, _depth_cache_last_save
+    done, result = depth_job.poll()
+    if not done:
+        return False
+    updated = False
+    secid = depth_job_secid
+    depth_job_secid = None
+    if result is not None and secid:
+        get_depth_cache()[secid] = result
+        if time.time() - _depth_cache_last_save > _DEPTH_CACHE_SAVE_INTERVAL:
+            save_depth_cache()
+            _depth_cache_last_save = time.time()
+        updated = True
+    if depth_pending is not None:
+        pending = depth_pending
+        depth_pending = None
+        start_depth_update(*pending)
+        updated = True
+    return updated
+
+
+def restart_depth_update(secid, name):
+    """R 键强制刷新：丢弃当前任务结果并重新启动（对应 ps1 Stop-Job 后重启）。"""
+    global depth_job_secid, depth_pending
+    if depth_job.running():
+        depth_job.thread = None  # 旧线程结果将被丢弃
+    depth_job_secid = None
+    depth_pending = None
+    start_depth_update(secid, name, force=True)
+
+
+# ── 三市成交额 ──────────────────────────────────────────────
+
+def start_market_total_update():
+    market_job.start(warm_market_total_cache)
+
+
+def complete_market_total_update():
+    done, _ = market_job.poll()
+    return done
+
+
+# ── 半年涨跌 ────────────────────────────────────────────────
+
+def _today_str():
+    return time.strftime('%Y-%m-%d')
+
+
+def start_half_year_update(rows):
+    """并发抓取半年涨跌（最多 8 并发，对应 ps1 runspace pool）。
+
+    每只股票拉一次日 K 同时计算半年涨跌与日均线，避免重复请求。
+    """
+    if not fetch_hy or hy_job.running():
+        return
+    today = _today_str()
+    to_update = []
+    for r in rows:
+        secid = row_secid(r)
+        cached = hy_cache.get(secid)
+        if cached is None or cached.get('date') != today:
+            to_update.append(secid)
+    if not to_update:
+        return
+
+    def work():
+        results = {}
+        mas = {}
+        lock = threading.Lock()
+        sem = threading.Semaphore(8)
+
+        def one(s):
+            try:
+                with sem:
+                    klines = fetch_daily_klines(s, 300)
+                pct = get_half_year_pct(s, klines=klines)
+                entry = compute_daily_mas(s, klines=klines)
+                with lock:
+                    if pct is not None:
+                        results[s] = pct
+                    if entry is not None:
+                        mas[s] = entry
+            except Exception:
+                pass
+
+        threads = [threading.Thread(target=one, args=(s,)) for s in to_update]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        return {'pct': results, 'ma': mas}
+
+    hy_job.start(work)
+
+
+def complete_half_year_update():
+    done, result = hy_job.poll()
+    if not done or not result:
+        return False
+    today = _today_str()
+    for secid, pct in result.get('pct', {}).items():
+        hy_cache[secid] = {'pct': pct, 'date': today}
+    save_json_cache(HY_CACHE_FILE, hy_cache, 'hy')
+    ma_entries = result.get('ma', {})
+    if ma_entries:
+        ma_cache.update(ma_entries)
+        save_json_cache(MA_CACHE_FILE, ma_cache, 'ma')
+    return True
+
+
+def apply_half_year_pct(rows):
+    for r in rows:
+        cached = hy_cache.get(row_secid(r))
+        r['_hy_pct'] = cached.get('pct') if cached else None
+
+
+def update_half_year_cache_sync(rows):
+    """--once 模式同步更新半年涨跌缓存（对应 ps1 Update-HalfYearCache）。"""
+    today = _today_str()
+    changed_hy = False
+    changed_ma = False
+    for r in rows:
+        secid = row_secid(r)
+        cached = hy_cache.get(secid)
+        if cached is not None and cached.get('date') == today:
+            continue
+        klines = fetch_daily_klines(secid, 300)
+        pct = get_half_year_pct(secid, klines=klines)
+        if pct is not None:
+            hy_cache[secid] = {'pct': pct, 'date': today}
+            changed_hy = True
+        entry = compute_daily_mas(secid, klines=klines)
+        if entry is not None:
+            ma_cache[secid] = entry
+            changed_ma = True
+    if changed_hy:
+        save_json_cache(HY_CACHE_FILE, hy_cache, 'hy')
+    if changed_ma:
+        save_json_cache(MA_CACHE_FILE, ma_cache, 'ma')
+
+
+# ── 日均线 ──────────────────────────────────────────────────
+
+def start_ma_update(secids):
+    if ma_job.running():
+        return
+    today = _today_str()
+    to_update = []
+    for secid in secids:
+        cached = ma_cache.get(secid)
+        if cached is None or cached.get('date') != today or cached.get('ma5') is None:
+            to_update.append(secid)
+    if not to_update:
+        return
+
+    def work():
+        result = {}
+        for secid in to_update:
+            entry = compute_daily_mas(secid)
+            if entry is not None:
+                result[secid] = entry
+        return result
+
+    ma_job.start(work)
+
+
+def complete_ma_update():
+    done, result = ma_job.poll()
+    if not done or not result:
+        return False
+    ma_cache.update(result)
+    save_json_cache(MA_CACHE_FILE, ma_cache, 'ma')
+    return True
+
+
+def get_daily_mas(secid):
+    """只读当天缓存；缺失时触发后台补齐并返回 None（对应 ps1 Get-DailyMAs）。"""
+    today = _today_str()
+    cached = ma_cache.get(secid)
+    if cached is not None and cached.get('date') == today:
+        if cached.get('ma5') is None:
+            start_ma_update([secid])
+        if any(cached.get(f'ma{p}') is not None for p in (5, 10, 20, 30, 120, 250)):
+            return cached
+        return None
+    start_ma_update([secid])
+    return None
+
+
+# ── PE / PB ─────────────────────────────────────────────────
+
+def start_pepb_update(secids):
+    if pepb_job.running() or not secids:
+        return
+    today = _today_str()
+    to_update = [s for s in secids
+                 if pepb_cache.get(s) is None or pepb_cache[s].get('date') != today]
+    if not to_update:
+        return
+
+    def work():
+        # 批量接口一次带回全部，替代逐股请求 + 错时等待
+        return fetch_pepb_batch(to_update)
+
+    pepb_job.start(work)
+
+
+def complete_pepb_update():
+    done, result = pepb_job.poll()
+    if not done or not result:
+        return False
+    today = _today_str()
+    for secid, v in result.items():
+        pepb_cache[secid] = {'date': today, 'pe': v.get('pe'), 'pb': v.get('pb')}
+    save_json_cache(PEPB_CACHE_FILE, pepb_cache, 'pepb')
+    return True
+
+
+def get_pepb(secid):
+    """只读当天缓存；缺失时触发后台补齐并返回 None（对应 ps1 Get-Pepb）。"""
+    today = _today_str()
+    cached = pepb_cache.get(secid)
+    if cached is not None and cached.get('date') == today:
+        return {'pe': cached.get('pe'), 'pb': cached.get('pb')}
+    start_pepb_update([secid])
+    return None
+
+
+# ════════════════════════════════════════════════════════════
+# 格式化
+# ════════════════════════════════════════════════════════════
+
+def _fmt_depth(v, digits):
+    if v is None or v == '' or v == '-':
+        return ''
+    return fmt_num(v, digits)
 
 
 def _fmt_yi(v):
-    """把金额格式化为 亿，返回纯数值（单位在标签中）。"""
     try:
-        return f"{float(v)/1e8:.2f}"
+        return f"{float(v) / 1e8:.2f}"
     except (TypeError, ValueError):
         return '-'
 
 
 def _fmt_cap(v):
-    """把市值格式化为 亿 或 万亿：默认用亿，>=1万亿时切换为万亿并保留3位小数。"""
     try:
         f = float(v)
         if f >= 1e12:
-            return f"{f/1e12:.3f}", '万亿'
-        return f"{f/1e8:.2f}", '亿'
+            return f"{f / 1e12:.3f}", '万亿'
+        return f"{f / 1e8:.2f}", '亿'
     except (TypeError, ValueError):
         return '-', '亿'
-
-
-def _fmt_depth_price(v, digits=2):
-    return fmt_num(v, digits=digits)
-
-
-def _fmt_depth_vol(v):
-    try:
-        return f"{int(v):,}"
-    except (TypeError, ValueError):
-        return '-'
 
 
 def _fmt_latest_vol(v):
@@ -190,326 +663,604 @@ def _fmt_latest_vol(v):
         return '-'
 
 
-def _row_to_secid(row):
-    """把行情行转换为东方财富 secid。"""
-    market = str(row.get(F_MARKET, '0'))
-    code = row.get(F_CODE, '')
-    return f"{market}.{code}"
-
-
-def _left_line(label, value, width=20):
-    """左侧信息行：标签左对齐、数值右对齐，总显示宽度固定。"""
-    label = str(label)
-    value = str(value)
-    label_w = display_width(label)
-    value_w = display_width(value)
-    # 标签占 6 显示宽度（3 个汉字），数值占 14 显示宽度
-    label_pad = label + ' ' * max(0, 6 - label_w)
-    value_pad = ' ' * max(0, 14 - value_w) + value
-    return label_pad + ' ' + value_pad
-
-
-def _left_line_compact(label, value, value_width=16):
-    """左侧信息行：标签区固定 6 显示宽，后空 3 格，数值区固定宽度左对齐。"""
-    label = str(label)
-    value = str(value)
-    label_w = display_width(label)
-    label_pad = label + ' ' * max(0, 6 - label_w)
-    value_pad = pad_right(value, value_width)
-    return label_pad + '   ' + value_pad
+def _fmt_avg_price(row, amt, vol, digits):
+    """分时均价 = 成交额 / 成交量(股)。"""
+    try:
+        if _is_missing(amt):
+            amt = row.get(F_AMT)
+        if _is_missing(vol):
+            vol = row.get(F_VOL)
+        amt = float(amt)
+        vol = float(vol)
+        if vol <= 0:
+            return '-'
+        return fmt_num(amt / (vol * 100), digits)
+    except (TypeError, ValueError):
+        return '-'
 
 
 def _fmt_price_with_pct(price, pct, total_width=16, min_gap=3):
-    """把价格与涨跌幅组合成固定总宽度，中间至少 min_gap 个空格。"""
     price = str(price)
     pct = str(pct)
-    price_w = display_width(price)
-    pct_w = display_width(pct)
-    available = total_width - price_w - pct_w
+    available = total_width - display_width(price) - display_width(pct)
     gap = min_gap if available >= min_gap else max(1, available)
     return price + ' ' * gap + pct
 
 
-def _right_line(label, price, vol):
-    """右侧盘口行：档位左对齐，价格和数量右对齐。"""
-    label = str(label)
-    price = str(price)
-    vol = str(vol)
-    label_pad = label + ' ' * max(0, 4 - display_width(label))
-    price_pad = ' ' * max(0, 10 - display_width(price)) + price
-    vol_pad = ' ' * max(0, 12 - display_width(vol)) + vol
-    return f"{label_pad} {price_pad} {vol_pad}"
+def _pct_vs_prev(value, prev_close):
+    """相对昨收的带符号涨跌幅百分比字符串。"""
+    v = _safe_float(value)
+    if v is None or not prev_close:
+        return '-'
+    pct = round((v - prev_close) / prev_close * 100, 2)
+    sign = '+' if pct > 0 else ''
+    return f"{sign}{pct}%"
 
 
-def _safe_float(v):
-    try:
-        return float(v)
-    except (TypeError, ValueError):
-        return None
-
-
-def _fmt_price_pct(price, prev_close):
-    """计算某价格相对昨收的涨跌幅百分比。"""
+def _fmt_etf_premium(price, iopv):
+    """ETF 溢价率 = (最新价 / IOPV - 1) × 100%（对应 ps1 Format-EtfPremiumRate）。"""
+    if price in (None, '-') or iopv in (None, '-'):
+        return '-'
     try:
         p = float(price)
-        pc = float(prev_close)
-        if pc == 0:
+        nav = float(iopv)
+        if p <= 0 or nav <= 0:
             return '-'
-        pct = (p - pc) / pc * 100
-        sign = '+' if pct > 0 else ''
-        return f"{sign}{pct:.2f}%"
-    except (TypeError, ValueError):
-        return '-'
-
-
-def _calc_seal_amount(depth, row):
-    """若当前价格触及涨停/跌停，计算并返回封板金额（元）。"""
-    price = _safe_float(
-        depth.get('price') if depth.get('price') is not None else row.get(F_PRICE)
-    )
-    limit_up = _safe_float(depth.get('limit_up'))
-    limit_down = _safe_float(depth.get('limit_down'))
-    if price is None:
-        return None, None
-
-    digits = 3 if is_etf(row) else 2
-    eps = 10 ** (-digits - 1)
-
-    bids = depth.get('bids', [])
-    asks = depth.get('asks', [])
-
-    if limit_up is not None and abs(price - limit_up) < eps:
-        if bids and bids[0][0] is not None and bids[0][1] is not None:
-            seal_price, seal_vol = bids[0]
-            return '买一封板', seal_price * seal_vol * 100
-
-    if limit_down is not None and abs(price - limit_down) < eps:
-        if asks and asks[0][0] is not None and asks[0][1] is not None:
-            seal_price, seal_vol = asks[0]
-            return '卖一封板', seal_price * seal_vol * 100
-
-    return None, None
-
-
-def _build_depth_skeleton(row):
-    """用列表行情行构造盘口骨架。
-
-    名称、昨收、今开、最高、最低等静态字段可立即显示；
-    五档盘口等动态字段留空，等待后台异步刷新。
-    """
-    return {
-        'name': row.get(F_NAME, ''),
-        'code': row.get(F_CODE, ''),
-        'price': None,
-        'prev_close': _safe_float(row.get(F_PREV_CLOSE)),
-        'open': _safe_float(row.get(F_OPEN)),
-        'high': _safe_float(row.get(F_HIGH)),
-        'low': _safe_float(row.get(F_LOW)),
-        'volume': None,
-        'amount': None,
-        'turnover': _safe_float(row.get(F_TURNOVER)),
-        'change': _safe_float(row.get(F_CHG)),
-        'pct_chg': _safe_float(row.get(F_PCT_CHG)),
-        'iopv': _safe_float(row.get(F_IOPV)),
-        'limit_up': None,
-        'limit_down': None,
-        'asks': [],
-        'bids': [],
-    }
-
-
-def _fmt_depth_title(depth, row):
-    """格式化盘口窗口标题行：代码 名称 当前价格▲▼ 涨跌额 涨跌幅 现手。"""
-    name = depth.get('name') or row.get(F_NAME, '')
-    code = depth.get('code') or row.get(F_CODE, '')
-    price_digits = 3 if is_etf(row) else 2
-    price_value = depth.get('price') if depth.get('price') is not None else row.get(F_PRICE)
-    change_value = depth.get('change') if depth.get('change') is not None else row.get(F_CHG)
-    pct_value = depth.get('pct_chg') if depth.get('pct_chg') is not None else row.get(F_PCT_CHG)
-    price = fmt_num(price_value, digits=price_digits)
-    change = fmt_num(change_value, digits=price_digits)
-    pct = fmt_num(pct_value)
-    latest_vol = _fmt_latest_vol(row.get(F_LATEST_VOL))
-    try:
-        c = float(depth.get('change') if depth.get('change') is not None else row.get(F_CHG))
-        arrow = '▲' if c > 0 else '▼' if c < 0 else '─'
-    except (TypeError, ValueError):
-        arrow = '─'
-    code_pad = pad_right(code, 6)
-    name_pad = pad_right(name, 8)
-    price_part = price + ' ' + arrow
-    price_col = pad_left(price_part, 10)
-    change_col = pad_left(change, 9)
-    pct_col = pad_left(pct + '%', 7)
-    vol_col = pad_left(latest_vol, 11)
-    return f"{code_pad} {name_pad} {price_col} {change_col} {pct_col} {vol_col}"
-
-
-def _fmt_avg_price(row):
-    """计算分时均价 = 成交额 / 成交量(股)。"""
-    try:
-        amt = float(row.get(F_AMT, 0))
-        vol = float(row.get(F_VOL, 0))
-        if vol <= 0 or amt <= 0:
-            return '-'
-        digits = 3 if is_etf(row) else 2
-        return fmt_num(amt / (vol * 100), digits=digits)
-    except (TypeError, ValueError):
-        return '-'
-
-
-def _fmt_etf_premium(row, price=None, iopv=None):
-    """ETF 溢价率 = (最新价 / IOPV - 1) × 100%。"""
-    if not is_etf(row):
-        return '-'
-    if price is None:
-        price = row.get(F_PRICE)
-    if iopv is None:
-        iopv = row.get(F_IOPV)
-    try:
-        price = float(price)
-        iopv = float(iopv)
-        if price <= 0 or iopv <= 0:
-            return '-'
-        premium = round((price / iopv - 1) * 100, 2)
+        premium = round((p / nav - 1) * 100, 2)
         if premium == 0:
             premium = 0.0
         sign = '+' if premium > 0 else ''
-        return f"{sign}{premium:.2f}%"
+        return f"{sign}{fmt_num(premium)}%"
     except (TypeError, ValueError):
         return '-'
 
 
-def print_depth(depth, row):
-    """打印单只股票盘口详情窗口。depth 可能是完整数据，也可能是仅含静态行情的骨架。"""
-    if depth is None:
-        depth = {}
+def format_ma_lines(mas, digits, max_width=57):
+    """日均线两行（标签 + 数值），对应 ps1 Format-MaLines。"""
+    labels = ['均', '5日', '10日', '20日', '30日', '120日', '250日']
+    vals = [fmt_num((mas or {}).get(f'ma{p}'), digits) for p in (5, 10, 20, 30, 120, 250)]
+    col_widths = [2]
+    for i in range(1, len(labels)):
+        col_widths.append(max(display_width(labels[i]), display_width(vals[i - 1])))
+    content_width = sum(col_widths)
+    sep = 4
+    while sep > 1 and content_width + (len(labels) - 1) * sep > max_width:
+        sep -= 1
+    sep_str = ' ' * sep
+    header = sep_str.join(pad_right(labels[i], col_widths[i]) for i in range(len(labels)))
+    values = sep_str.join(
+        [pad_right('线', col_widths[0])] +
+        [pad_left(vals[i - 1], col_widths[i]) for i in range(1, len(labels))]
+    )
+    return [header, values]
 
-    print(_fmt_depth_title(depth, row))
 
-    price_digits = 3 if is_etf(row) else 2
-    price = fmt_num(depth.get('price') if depth.get('price') is not None else row.get(F_PRICE), digits=price_digits)
-    prev_close = fmt_num(depth.get('prev_close') if depth.get('prev_close') is not None else row.get(F_PREV_CLOSE), digits=price_digits)
-    open_price = fmt_num(depth.get('open') if depth.get('open') is not None else row.get(F_OPEN), digits=price_digits)
-    high = fmt_num(depth.get('high') if depth.get('high') is not None else row.get(F_HIGH), digits=price_digits)
-    low = fmt_num(depth.get('low') if depth.get('low') is not None else row.get(F_LOW), digits=price_digits)
-    prev_close_raw = depth.get('prev_close') if depth.get('prev_close') is not None else row.get(F_PREV_CLOSE)
-    high_pct = _fmt_price_pct(depth.get('high') if depth.get('high') is not None else row.get(F_HIGH), prev_close_raw)
-    low_pct = _fmt_price_pct(depth.get('low') if depth.get('low') is not None else row.get(F_LOW), prev_close_raw)
-    limit_up = fmt_num(depth.get('limit_up'), digits=price_digits)
-    limit_down = fmt_num(depth.get('limit_down'), digits=price_digits)
+def _build_depth_skeleton(row):
+    """用列表行情字段构造盘口骨架，五档留空等待后台数据。"""
+    pairs = [(None, None)] * 5
+    return {
+        'name': row.get(F_NAME, ''),
+        'code': row.get(F_CODE, ''),
+        'price': row.get(F_PRICE),
+        'prev_close': row.get(F_PREV_CLOSE),
+        'open': row.get(F_OPEN),
+        'high': row.get(F_HIGH),
+        'low': row.get(F_LOW),
+        'volume': None,
+        'amount': None,
+        'turnover': None,
+        'change': row.get(F_CHG),
+        'pct_chg': row.get(F_PCT_CHG),
+        'iopv': row.get(F_IOPV),
+        'asks': list(pairs),
+        'bids': list(pairs),
+    }
 
-    turnover = fmt_num(row.get(F_TURNOVER))
-    vol_ratio = fmt_num(row.get(F_VOL_RATIO))
-    amount = _fmt_yi(row.get(F_AMT))
-    total_cap, total_cap_unit = _fmt_cap(row.get(F_TOTAL_CAP))
-    float_cap, float_cap_unit = _fmt_cap(row.get(F_FLOAT_CAP))
-    latest_vol = _fmt_latest_vol(row.get(F_LATEST_VOL))
-    avg_price = _fmt_avg_price(row)
-    pe = fmt_num(row.get(F_PE))
-    pb = fmt_num(row.get(F_PB))
 
+def _calc_seal_amount(d):
+    """若最新价触及涨停/跌停，返回 ('封板', 金额元)（对应 ps1 Get-SealAmount）。"""
+    price = _safe_float(d.get('price'))
+    if price is None:
+        return None, None
+    name = str(d.get('name') or '')
+    code = str(d.get('code') or '')
+    if 'ETF' in name.upper():
+        return None, None
+    prev_close = _safe_float(d.get('prev_close'))
+    if not prev_close:
+        return None, None
+    ratio = _limit_ratio_for_code(code, name)
+    digits = 2
+    eps = 10 ** (-digits - 1)
+    limit_up = round(prev_close * (1 + ratio), digits)
+    limit_down = round(prev_close * (1 - ratio), digits)
+    bids = d.get('bids') or []
+    asks = d.get('asks') or []
+    if abs(price - limit_up) < eps:
+        if bids and bids[0][0] is not None and bids[0][1] is not None:
+            return '封板', bids[0][0] * bids[0][1] * 100
+    if abs(price - limit_down) < eps:
+        if asks and asks[0][0] is not None and asks[0][1] is not None:
+            return '封板', asks[0][0] * asks[0][1] * 100
+    return None, None
+
+
+def button_bar_text(stealth_mode, depth_mode):
+    if depth_mode:
+        labels = (['R refresh', '↑↓ switch', '← back'] if stealth_mode
+                  else ['R 刷新', '↑↓ 切换', '← 返回'])
+    else:
+        labels = (['R refresh', 'C sort%', 'V sortVR', 'B hide', 'S mode', '←/Esc exit']
+                  if stealth_mode
+                  else ['R 刷新', 'C 涨跌幅排序', 'V 量比排序', 'B 伪装', 'S 切换', '←/Esc 退出'])
+    return ' '.join(f'[{l}]' for l in labels)
+
+
+# ════════════════════════════════════════════════════════════
+# 帧构造
+# ════════════════════════════════════════════════════════════
+
+def _fmt_stock_row_stealth(r, has_cursor):
+    cursor = '>' if has_cursor else ('!' if is_quote_stale(r) else ' ')
+    digits = 3 if is_etf(r) else 2
+    price = fmt_num(r.get(F_PRICE), digits)
+    change = fmt_num(r.get(F_CHG), digits)
+    pct = fmt_num(r.get(F_PCT_CHG))
+    turnover = fmt_num(r.get(F_TURNOVER))
+    turnover_str = '-' if turnover == '-' else turnover + '%'
+    vr = fmt_num(r.get(F_VOL_RATIO))
+    return (cursor + pad_left(str(r.get(F_CODE, '')), 7) + ' '
+            + pad_right(truncate_name(r.get(F_NAME, '')), 8) + ' '
+            + pad_left(pct + '%', 9) + ' ' + pad_left(change, 9) + ' '
+            + pad_left(price, 8) + ' ' + pad_left(vr, 8) + ' '
+            + pad_left(turnover_str, 8))
+
+
+def _fmt_stock_row_normal(r, has_cursor):
+    cursor = '>' if has_cursor else ('!' if is_quote_stale(r) else ' ')
+    digits = 3 if is_etf(r) else 2
+    code = str(r.get(F_CODE, ''))
+    name = truncate_name(r.get(F_NAME, ''))
+    price = fmt_num(r.get(F_PRICE), digits)
+    prev_close = fmt_num(r.get(F_PREV_CLOSE), digits)
+    open_price, open_arrow = fmt_open_price(r.get(F_OPEN), r.get(F_PREV_CLOSE), digits)
+    high = fmt_num(r.get(F_HIGH), digits)
+    low = fmt_num(r.get(F_LOW), digits)
+    change = fmt_num(r.get(F_CHG), digits)
+    pct = fmt_num(r.get(F_PCT_CHG))
+    turnover = fmt_num(r.get(F_TURNOVER))
+    vr = fmt_num(r.get(F_VOL_RATIO))
+    amount = fmt_num(r.get(F_AMT), 2, 100000000)
+    hy_pct = fmt_num(r.get('_hy_pct'))
+    return (cursor + pad_left(code, 7) + ' ' + pad_right(name, 8) + ' '
+            + pad_left(pct + '%', 8)
+            + ' ' + pad_left(change, 8) + ' ' + pad_left(price, 7) + ' '
+            + pad_left(prev_close, 7) + ' ' + pad_left(open_price, 7) + open_arrow
+            + ' ' + pad_left(high, 7) + ' ' + pad_left(low, 7) + ' '
+            + pad_left(vr, 7) + ' ' + pad_left(turnover, 8) + ' '
+            + pad_left(amount, 9) + ' ' + pad_left(hy_pct + '%', 10))
+
+
+def build_list_frame(display_rows, index_rows, cursor_index):
+    """构造列表页帧（对应 ps1 Print-Quotes / Print-StockRows / Print-IndexRows）。"""
+    frame = []
+    now = time.strftime('%H:%M:%S', last_quote_success) if last_quote_success else '--:--:--'
+    if stealth:
+        frame.append((f'System Monitor  |  Data: {now} (Refresh: {interval}s)', GRAY))
+        header = (' ' + pad_left('Code', 7) + ' ' + pad_right('Name', 8) + ' '
+                  + pad_left('Chg%', 9) + ' ' + pad_left('Chg', 9) + ' '
+                  + pad_left('Last', 8) + ' ' + pad_left('VolR', 8) + ' '
+                  + pad_left('Turn%', 8))
+        frame.append((header, GRAY))
+        frame.append(('-' * STEALTH_TABLE_WIDTH, DARK))
+        for j, r in enumerate(display_rows):
+            frame.append((_fmt_stock_row_stealth(r, j == cursor_index), GRAY))
+        # 办公模式固定显示上证指数、深证成指
+        rows_to_show = [r for r in index_rows
+                        if r.get(F_NAME) in ('上证指数', '深证成指')]
+        if rows_to_show:
+            frame.append(('-' * STEALTH_TABLE_WIDTH, DARK))
+            for r in rows_to_show:
+                name = truncate_name(r.get(F_NAME, ''))
+                price = fmt_num(r.get(F_PRICE))
+                change = fmt_num(r.get(F_CHG))
+                pct = fmt_num(r.get(F_PCT_CHG))
+                line = (pad_right(name, 8) + ' ' + pad_left(price, 10) + ' '
+                        + pad_left(f'{change} / {pct}%', 20))
+                frame.append((line, GRAY))
+            info = get_market_total_amounts(index_rows)
+            line = build_market_total_line(info, stealth=True,
+                                           table_width=STEALTH_TABLE_WIDTH)
+            if line:
+                frame.append((line, GRAY))
+        frame.append(('', GRAY))
+        frame.append((button_bar_text(True, False), GRAY))
+        if quote_status:
+            frame.append((quote_status, DARK))
+    else:
+        frame.append((f'自选股行情 ({len(display_rows)} 只)    行情时间: {now} ({interval} 秒自动刷新)', WHITE))
+        header = (' ' + pad_left('代码', 7) + ' ' + pad_right('名称', 8) + ' '
+                  + pad_left('涨跌幅', 8) + ' ' + pad_left('涨跌额', 8) + ' '
+                  + pad_left('最新', 7) + ' ' + pad_left('昨收', 7) + ' '
+                  + pad_left('今开', 8) + ' ' + pad_left('最高', 7) + ' '
+                  + pad_left('最低', 7) + ' ' + pad_left('量比', 7) + ' '
+                  + pad_left('换手%', 8) + ' ' + pad_left('成交额', 9) + ' '
+                  + pad_left('半年涨跌', 10))
+        width = shutil.get_terminal_size().columns if has_console else NORMAL_TABLE_WIDTH + 1
+        frame.append((_truncate_to_width(header, width - 1), WHITE))
+        frame.append(('-' * min(NORMAL_TABLE_WIDTH, width - 1), DARK))
+        for j, r in enumerate(display_rows):
+            style = WHITE + (BG_EVEN if j % 2 == 0 else BG_ODD)
+            frame.append((_fmt_stock_row_normal(r, j == cursor_index), style))
+        if show_index and index_rows:
+            for line in build_index_lines(index_rows, NORMAL_TABLE_WIDTH):
+                frame.append((line, WHITE))
+            info = get_market_total_amounts(index_rows)
+            line = build_market_total_line(info, table_width=NORMAL_TABLE_WIDTH)
+            if line:
+                frame.append((line, WHITE))
+        if quote_status:
+            frame.append((quote_status, DARK))
+        frame.append(('', WHITE))
+        frame.append((button_bar_text(False, False), DARK))
+    return frame
+
+
+def build_depth_frame(row):
+    """构造盘口详情帧（对应 ps1 Show-DepthView）。"""
+    secid = row_secid(row)
+    d = get_fresh_depth_cache(secid)
+    if d is None:
+        d = _build_depth_skeleton(row)
+    start_depth_update(secid, row.get(F_NAME, ''))
+
+    name = str(d.get('name') or row.get(F_NAME, ''))
+    code = str(d.get('code') or row.get(F_CODE, ''))
+    etf = 'ETF' in name.upper()
+    digits = 3 if etf else 2
+    price_val = _safe_float(d.get('price'))
+    has_quote = price_val is not None and price_val != 0
+    normal = GRAY if stealth else WHITE
+    red = GRAY if stealth else RED
+    green = GRAY if stealth else GREEN
     main_sep = '-' * 57
-    print(main_sep)
+    frame = []
 
-    left_lines = [
-        _left_line_compact('最新', price),
-        _left_line_compact('均价', avg_price),
-        _left_line_compact('昨收', prev_close),
-        _left_line_compact('今开', open_price),
-        _left_line_compact('最高', _fmt_price_with_pct(high, high_pct)),
-        _left_line_compact('最低', _fmt_price_with_pct(low, low_pct)),
-        _left_line_compact('涨停', limit_up),
-        _left_line_compact('跌停', limit_down),
-        _left_line_compact('换手', turnover + '%'),
-        _left_line_compact('成交', amount + '亿'),
-        _left_line_compact('量比', vol_ratio),
+    if has_quote:
+        price = fmt_num(d.get('price'), digits)
+        change = fmt_num(d.get('change'), digits)
+        pct = fmt_num(d.get('pct_chg'))
+        c = _safe_float(d.get('change')) or 0
+        if c > 0:
+            arrow, hstyle = '▲', red
+        elif c < 0:
+            arrow, hstyle = '▼', green
+        else:
+            arrow, hstyle = '─', normal
+        header = (pad_right(code, 6) + ' ' + pad_right(truncate_name(name), 8) + ' '
+                  + pad_left(price + ' ' + arrow, 10) + ' ' + pad_left(change, 9) + ' '
+                  + pad_left(pct + '%', 7) + ' '
+                  + pad_left(_fmt_latest_vol(row.get(F_LATEST_VOL)), 11))
+    else:
+        hstyle = GRAY if stealth else DARK
+        header = (pad_right(code, 6) + ' ' + pad_right(truncate_name(name), 8)
+                  + '          未开盘')
+    frame.append((header, hstyle))
+
+    if has_quote:
+        frame.append((main_sep, DARK))
+        prev_close = _safe_float(d.get('prev_close'))
+        limit_up = limit_down = None
+        if not etf and prev_close:
+            ratio = _limit_ratio_for_code(code, name)
+            limit_up = round(prev_close * (1 + ratio), 2)
+            limit_down = round(prev_close * (1 - ratio), 2)
+        labels = ['均价', '昨收', '今开', '最高', '最低', '涨停', '跌停', '换手', '成交', '量比']
+        values = [
+            _fmt_avg_price(row, d.get('amount'), d.get('volume'), digits),
+            fmt_num(d.get('prev_close'), digits),
+            fmt_num(d.get('open'), digits),
+            _fmt_price_with_pct(fmt_num(d.get('high'), digits),
+                                _pct_vs_prev(d.get('high'), prev_close)),
+            _fmt_price_with_pct(fmt_num(d.get('low'), digits),
+                                _pct_vs_prev(d.get('low'), prev_close)),
+            fmt_num(limit_up, digits),
+            fmt_num(limit_down, digits),
+            fmt_num(row.get(F_TURNOVER)) + '%',
+            _fmt_yi(row.get(F_AMT)) + '亿',
+            fmt_num(row.get(F_VOL_RATIO)),
+        ]
+        if etf:
+            labels.append('溢价率')
+            iopv = d.get('iopv') if d.get('iopv') is not None else row.get(F_IOPV)
+            values.append(_fmt_etf_premium(d.get('price'), iopv))
+
+        asks = d.get('asks') or []
+        bids = d.get('bids') or []
+        right_lines = []
+        has_depth = False
+        for i in range(4, -1, -1):
+            p, v = asks[i] if i < len(asks) else (None, None)
+            ps, vs = _fmt_depth(p, digits), _fmt_depth(v, 0)
+            if ps and vs:
+                has_depth = True
+            right_lines.append(pad_right(f'卖{i + 1}', 4) + ' '
+                               + pad_left(ps, 10) + ' ' + pad_left(vs, 12))
+        right_lines.append('-' * 28)
+        for i in range(5):
+            p, v = bids[i] if i < len(bids) else (None, None)
+            ps, vs = _fmt_depth(p, digits), _fmt_depth(v, 0)
+            if ps and vs:
+                has_depth = True
+            right_lines.append(pad_right(f'买{i + 1}', 4) + ' '
+                               + pad_left(ps, 10) + ' ' + pad_left(vs, 12))
+
+        seal_label = seal_amount = None
+        if has_depth:
+            seal_label, seal_amount = _calc_seal_amount(d)
+        for i in range(len(right_lines)):
+            if i < len(labels):
+                left = pad_right(labels[i], 6) + ' ' + pad_right(values[i], 16)
+            elif seal_label and seal_amount is not None and i == len(labels):
+                left = (pad_right(seal_label, 6) + ' '
+                        + pad_right(_fmt_yi(seal_amount) + '亿', 16))
+            else:
+                left = ' ' * 23
+            frame.append((left + '    ' + right_lines[i], normal))
+        frame.append((main_sep, DARK))
+        mas = get_daily_mas(secid)
+        for line in format_ma_lines(mas, digits, len(main_sep)):
+            frame.append((line, normal))
+        frame.append((main_sep, DARK))
+        pepb = get_pepb(secid)
+        total_cap, total_unit = _fmt_cap(row.get(F_TOTAL_CAP))
+        float_cap, float_unit = _fmt_cap(row.get(F_FLOAT_CAP))
+        if pepb is not None:
+            pe_display = '-' if (pepb.get('pe') or 0) < 0 else fmt_num(pepb.get('pe'))
+            frame.append((pad_right('市值', 6) + ' ' + pad_left(total_cap + total_unit, 14)
+                          + '        ' + pad_right('PE', 6) + ' ' + pad_left(pe_display, 14), normal))
+            frame.append((pad_right('流通', 6) + ' ' + pad_left(float_cap + float_unit, 14)
+                          + '        ' + pad_right('PB', 6) + ' ' + pad_left(fmt_num(pepb.get('pb')), 14), normal))
+        else:
+            frame.append((pad_right('市值', 6) + ' ' + pad_left(total_cap + total_unit, 14)
+                          + '        ' + pad_right('流通', 6) + ' ' + pad_left(float_cap + float_unit, 14), normal))
+        frame.append(('', normal))
+    else:
+        frame.append(('  暂无行情', DARK))
+
+    depth_time = d.get('fetched_at') or '等待后台刷新'
+    frame.append((f'盘口数据时间: {depth_time}', DARK))
+    frame.append(('', normal))
+    frame.append(('', normal))
+    frame.append((button_bar_text(stealth, True), GRAY if stealth else DARK))
+    return frame
+
+
+def build_boss_frame():
+    """老板键伪装画面：npm 构建日志（对应 ps1 Show-FakeScreen）。"""
+    t = time.strftime('%H:%M:%S')
+    lines = [
+        '> npm run build',
+        '',
+        '> project@1.0.0 build D:\\project',
+        '',
+        '> tsc && vite build',
+        '',
+        'vite v5.0.0 building for production...',
+        '[12:34:56] 128 modules transformed.',
+        'dist/index.html                   0.45 kB',
+        'dist/assets/index-a1b2c3d4.js   142.31 kB',
+        '[12:34:56] built in 3.42s',
+        '',
     ]
-    if is_etf(row):
-        left_lines.append(_left_line_compact(
-            '溢价率', _fmt_etf_premium(row, depth.get('price'), depth.get('iopv'))
-        ))
-
-    asks = depth.get('asks', [])
-    bids = depth.get('bids', [])
-    right_lines = []
-    for i in range(5, 0, -1):
-        price, vol = asks[5 - i] if len(asks) >= i else (None, None)
-        right_lines.append(
-            _right_line(f"卖{i}", _fmt_depth_price(price), _fmt_depth_vol(vol))
-        )
-    right_lines.append('-' * 28)
-    for i in range(1, 6):
-        price, vol = bids[i - 1] if len(bids) >= i else (None, None)
-        right_lines.append(
-            _right_line(f"买{i}", _fmt_depth_price(price), _fmt_depth_vol(vol))
-        )
-
-    for i in range(len(left_lines)):
-        left = left_lines[i]
-        right = right_lines[i] if i < len(right_lines) else ''
-        print(f"{left}    {right}")
-
-    print(main_sep)
-
-    def _bottom_pair(left_label, left_val, right_label, right_val):
-        left = _left_line_compact(left_label, left_val)
-        right = _left_line_compact(right_label, right_val)
-        left_w = display_width(left)
-        pad = max(1, 20 - left_w)
-        return left + ' ' * pad + right
-
-    print(_bottom_pair('市值', total_cap + total_cap_unit, 'PE', pe))
-    print(_bottom_pair('流通', float_cap + float_cap_unit, 'PB', pb))
-
-    seal_label, seal_amount = _calc_seal_amount(depth, row)
-    if seal_label and seal_amount is not None:
-        print(f"{seal_label}: {_fmt_yi(seal_amount)}亿")
-
-    print(f"盘口数据时间: {depth.get('_fetched_at', '等待后台刷新')}")
-    print()
-    print("[Enter/Esc 返回  R 刷新]")
+    frame = [(line, GRAY) for line in lines]
+    frame.append((f'[{t}] Watching for changes...', DARK))
+    return frame
 
 
-def wait_for_key_or_timeout(interval):
-    """轮询等待 interval 秒或直到有按键，返回按键字符串或 None。
+# ════════════════════════════════════════════════════════════
+# 排序
+# ════════════════════════════════════════════════════════════
 
-    以 0.1 秒为粒度轮询，既保证响应速度又不过分消耗 CPU。
-    """
-    elapsed = 0.0
-    step = 0.1
-    while elapsed < interval:
-        key = get_key()
-        if key is not None:
-            return key
-        time.sleep(step)
-        elapsed += step
+def get_sorted_rows(rows, sort_state):
+    """对应 ps1 Get-SortedRows：缺失值固定排最后。"""
+    if sort_state['c'] != 0:
+        field, desc = F_PCT_CHG, sort_state['c'] == 1
+    elif sort_state['v'] != 0:
+        field, desc = F_VOL_RATIO, sort_state['v'] == 1
+    else:
+        return rows
+
+    def key(r):
+        try:
+            v = float(r.get(field))
+        except (TypeError, ValueError):
+            return (1, 0.0)
+        return (0, -v if desc else v)
+
+    return sorted(rows, key=key)
+
+
+# ════════════════════════════════════════════════════════════
+# 数据组织
+# ════════════════════════════════════════════════════════════
+
+def _load_watchlist():
+    with open(os.path.join(BASE_DIR, 'watchlist.json'), 'r', encoding='utf-8') as f:
+        wl = json.load(f)
+    return wl.get('stocks', []), wl.get('indices', [])
+
+
+def get_quotes_once():
+    """一次性取数（--once 与初始化共用，对应 ps1 Get-Quotes）。"""
+    stocks, indices = _load_watchlist()
+    stock_sids = search_secids(stocks)
+    index_sids = search_secids(indices)
+    if not stock_sids and not index_sids:
+        return None, None, None, '没有可查询的股票或指数'
+    all_secids = list(stock_sids) + list(index_sids)
+    try:
+        all_rows = fetch_quote_rows(all_secids, stealth=stealth)
+    except Exception as e:
+        return [], [], None, f'行情获取失败: {e}'
+    index_set = set(index_sids)
+    stock_rows = [r for r in all_rows if row_secid(r) not in index_set]
+    index_rows = [r for r in all_rows if row_secid(r) in index_set]
+    return stock_rows, index_rows, (stock_sids, index_sids), None
+
+
+def initialize_quotes():
+    """首次全量拉取并计算分块参数（对应 ps1 Initialize-Quotes）。"""
+    global stock_secids, index_secids, last_quote_success, quote_status
+    global chunk_size, chunk_index, chunk_interval, next_chunk_time
+    global hy_start_interval, next_hy_start_time
+
+    stocks, indices = _load_watchlist()
+    stock_secids = search_secids(stocks)
+    index_secids = search_secids(indices)
+    if not stock_secids and not index_secids:
+        return '没有可查询的股票或指数'
+    all_secids = list(stock_secids) + list(index_secids)
+    try:
+        all_rows = fetch_quote_rows(all_secids, stealth=stealth)
+    except Exception as e:
+        return f'行情获取失败: {e}'
+    update_caches(all_rows)
+    last_quote_success = time.localtime()
+    quote_status = ''
+    # 清理已不在 watchlist 中的旧缓存条目
+    valid = set(stock_secids) | set(index_secids)
+    for cache in (stock_quote_cache, index_quote_cache):
+        for k in [k for k in cache if k not in valid]:
+            cache.pop(k, None)
+    # 分块参数：自选不超过 CHUNK_THRESHOLD 时整批一次拉取（ulist 支持批量），
+    # 请求数最少且数据同 tick；超过阈值才按约 3 秒一块拆分
+    CHUNK_THRESHOLD = 60
+    desired_chunk_interval = 3
+    stock_count = len(stock_secids)
+    if stock_count <= 0:
+        chunk_size = 0
+        chunk_index = 0
+        chunk_interval = interval
+    else:
+        if stock_count <= CHUNK_THRESHOLD:
+            chunk_size = stock_count
+        else:
+            chunk_count = max(1, min(int(interval / desired_chunk_interval), stock_count))
+            chunk_size = max(1, -(-stock_count // chunk_count))
+        chunk_index = 0
+        total_chunks = -(-stock_count // chunk_size)
+        chunk_interval = max(0.5, interval / total_chunks)
+    next_chunk_time = time.time() + chunk_interval
+    # 半年涨跌刷新计划：间隔为自动刷新间隔的 4 倍
+    hy_start_interval = interval * 4
+    today = _today_str()
+    needs_hy = any(hy_cache.get(s) is None or hy_cache[s].get('date') != today
+                   for s in stock_secids)
+    next_hy_start_time = time.time() if needs_hy else time.time() + hy_start_interval
+    # 启动后台错时抓取 PE/PB（只补当天缺失的缓存）
+    start_pepb_update(stock_secids)
     return None
 
 
+def update_next_chunk():
+    """分块增量刷新（对应 ps1 Update-NextChunk）。"""
+    global chunk_index, next_chunk_time
+    if quote_job.running():
+        return
+    stock_count = len(stock_secids)
+    if stock_count == 0:
+        if start_quote_update(index_secids, timeout=5):
+            next_chunk_time = time.time() + interval
+        return
+    total_chunks = -(-stock_count // chunk_size)
+    start = chunk_index * chunk_size
+    end = min(start + chunk_size, stock_count)
+    chunk_secids = stock_secids[start:end]
+    all_secids = list(chunk_secids)
+    if chunk_index == 0 and index_secids:
+        all_secids += index_secids
+    if start_quote_update(all_secids, timeout=5):
+        chunk_index = (chunk_index + 1) % total_chunks
+        next_chunk_time = time.time() + chunk_interval
+
+
+# ════════════════════════════════════════════════════════════
+# --once 模式
+# ════════════════════════════════════════════════════════════
+
+def run_once():
+    global last_quote_success
+    stock_rows, index_rows, _secids, err = get_quotes_once()
+    if err:
+        print(err)
+        sys.exit(1)
+    last_quote_success = time.localtime()
+    now = time.time()
+    for row in (stock_rows or []) + (index_rows or []):
+        quote_success_times[row_secid(row)] = now
+    if index_rows:
+        warm_market_total_cache()
+    apply_half_year_pct(stock_rows)
+    frame = build_list_frame(stock_rows, index_rows, 0)
+    use_color = has_console
+    for text, style in frame:
+        print((style + text + RESET) if use_color else text)
+    if fetch_hy:
+        update_half_year_cache_sync(stock_rows)
+
+
+# ════════════════════════════════════════════════════════════
+# 主流程
+# ════════════════════════════════════════════════════════════
+
+def print_help():
+    print('用法: python watch_quotes.py [刷新秒数] [--index on|off] [--stealth on|off] [--hy on|off] [--once]')
+    print()
+    print('参数:')
+    print('  刷新秒数           自动刷新间隔，默认 15 秒')
+    print('  --index on|off     是否显示指数方块，默认 off（办公模式固定显示上证/深证）')
+    print('  --stealth on|off   隐蔽模式（单色文字跟随终端配色、伪装窗口标题），默认 on')
+    print('  --hy on|off        启动时获取并缓存半年涨跌，默认 off')
+    print('  --once             只取一次数据后退出')
+    print('  -h, --help         显示此帮助信息')
+    print()
+    print('列表页快捷键:')
+    print('  R          立即刷新')
+    print('  C          按涨跌幅排序（高到低，再按恢复）')
+    print('  V          按量比排序（高到低，再按恢复）')
+    print('  S          切换办公/家庭模式')
+    print('  B / F9     老板键（伪装 npm 构建日志）')
+    print('  ↑/↓        移动光标')
+    print('  →/Enter    进入盘口详情（五档买卖）')
+    print('  ←/Esc      退出')
+    print()
+    print('盘口页快捷键:')
+    print('  R          刷新盘口')
+    print('  ↑/↓        上一只 / 下一只自选股')
+    print('  ←/Esc      返回列表')
+
+
 def main():
+    global interval, show_index, stealth, fetch_hy, has_console
+
     if '--help' in sys.argv or '-h' in sys.argv:
         print_help()
         return
 
-    interval = 3
-    show_index = True
-    once = False
     i = 1
     while i < len(sys.argv):
         arg = sys.argv[i]
         if arg in ('--index', '-index'):
             i += 1
-            if i >= len(sys.argv):
-                raise ValueError('--index 需要 on 或 off')
-            value = sys.argv[i].lower()
-            if value in ('on', 'true', '1'):
-                show_index = True
-            elif value in ('off', 'false', '0'):
-                show_index = False
-            else:
-                raise ValueError(f'无效的 --index 参数: {sys.argv[i]}')
-        elif arg == '--once':
+            show_index = i < len(sys.argv) and sys.argv[i].lower() in ('on', 'true')
+        elif arg in ('--stealth', '-stealth'):
+            i += 1
+            stealth = not (i < len(sys.argv) and sys.argv[i].lower() in ('off', 'false'))
+        elif arg in ('--hy', '-hy'):
+            i += 1
+            fetch_hy = i < len(sys.argv) and sys.argv[i].lower() in ('on', 'true')
+        elif arg in ('--once', '-once'):
             once = True
         else:
             try:
@@ -517,279 +1268,247 @@ def main():
             except ValueError:
                 raise ValueError(f'无法识别的参数: {arg}') from None
             if parsed <= 0:
-                raise ValueError('刷新秒数必须大于 0')
+                raise ValueError(f'刷新秒数必须大于 0: {arg}')
             interval = parsed
         i += 1
+    once = '--once' in sys.argv or '-once' in sys.argv
+
+    has_console = sys.stdout.isatty() and sys.stdin.isatty()
+    _enable_ansi_windows()
+    _init_row_bg()
+
+    # ── 加载缓存 ──
+    hy_cache.update(load_json_cache(HY_CACHE_FILE))
+    ma_cache.update(load_json_cache(MA_CACHE_FILE))
+    pepb_cache.update(load_json_cache(PEPB_CACHE_FILE))
+    get_depth_cache()
+    clear_stale_depth_cache()
+
+    if has_console and stealth:
+        set_title('System')
 
     if once:
-        stock_rows, index_rows, err, _ = get_quotes()
-        if err:
-            print(err)
-            sys.exit(1)
-        warm_market_total_cache()
-        print_quotes(stock_rows, index_rows, show_index)
+        run_once()
         return
 
-    # ── 交互模式 ──
-    stock_rows = []
-    index_rows = []
+    err = initialize_quotes()
+    if err:
+        print(err)
+        sys.exit(1)
+
+    boss_mode = False
     sort_state = {'c': 0, 'v': 0}  # 0=原样, 1=从高到低
-    selected_idx = 0
-    in_depth = False
-    current_depth = None
-    current_depth_row = None
-    depth_rows = []          # 盘口模式下可切换的股票列表
-    depth_idx = 0            # 当前盘口股票在 depth_rows 中的索引
-    depth_fetch_result = {'depth': None, 'done': False, 'error': None}
-    depth_fetch_thread = None
-    depth_fetch_generation = 0
-    depth_cache = {}         # secid -> 五档数据，切换股票时立即填充，后台拉到新数据再刷新
-    list_fetch_result = {'stocks': None, 'indices': None, 'done': False, 'error': None}
-    list_fetch_thread = None
-    list_fetch_generation = 0
-    list_status = ''
-    last_quote_success = None
+    cursor_index = 0
+    depth_mode = False
+    depth_secid = None
+    depth_row = None
+    depth_stock_rows = None
+    depth_stock_index = 0
+    depth_next_refresh_time = 0.0
 
-    def start_async_list_fetch():
-        """启动后台线程刷新列表行情，避免阻塞按键响应。"""
-        nonlocal list_fetch_thread, list_fetch_generation, list_status
-        list_fetch_generation += 1
-        gen = list_fetch_generation
-        list_fetch_result['done'] = False
-        list_fetch_result['error'] = None
-        list_status = '正在刷新...'
+    def enter_depth_mode(row, rows, start_index):
+        nonlocal depth_mode, depth_row, depth_secid
+        nonlocal depth_stock_rows, depth_stock_index, depth_next_refresh_time
+        depth_mode = True
+        depth_row = row
+        depth_secid = row_secid(row)
+        depth_stock_rows = rows
+        depth_stock_index = start_index
+        depth_next_refresh_time = time.time() + 10
+        force_redraw()
 
-        def fetcher():
-            nonlocal list_status, last_quote_success
-            try:
-                s_rows, i_rows, err, _ = get_quotes()
-            except Exception as e:
-                s_rows, i_rows, err = None, None, f'行情获取失败: {e}'
-            if gen == list_fetch_generation:
-                list_fetch_result['stocks'] = s_rows
-                list_fetch_result['indices'] = i_rows
-                list_fetch_result['error'] = err
-                list_fetch_result['done'] = True
-                if err:
-                    list_status = err + '，显示缓存数据'
-                else:
-                    last_quote_success = time.strftime('%Y-%m-%d %H:%M:%S')
-                    list_status = ''
-            if not err:
-                warm_market_total_cache()
+    def exit_depth_mode():
+        nonlocal depth_mode, depth_row, depth_secid
+        nonlocal depth_stock_rows, depth_next_refresh_time
+        global depth_pending
+        depth_mode = False
+        depth_secid = None
+        depth_pending = None
+        depth_row = None
+        depth_stock_rows = None
+        depth_next_refresh_time = 0.0
+        force_redraw()
 
-        list_fetch_thread = threading.Thread(target=fetcher, daemon=True)
-        list_fetch_thread.start()
-
-    def is_fetching_list():
-        return list_fetch_thread is not None and list_fetch_thread.is_alive()
-
-    def apply_list_result():
-        """把后台取回的列表数据合并到当前显示，返回错误字符串或 None。"""
-        nonlocal stock_rows, index_rows
-        err = list_fetch_result['error']
-        if not err and list_fetch_result['stocks'] is not None:
-            stock_rows = list_fetch_result['stocks'] or []
-            index_rows = list_fetch_result['indices'] or []
-        list_fetch_result['done'] = False
-        return err
-
-    def start_async_depth_fetch():
-        """启动后台线程获取当前盘口股票的五档数据。"""
-        nonlocal depth_fetch_thread, depth_fetch_generation
-        if current_depth_row is None:
-            return
-        depth_fetch_generation += 1
-        gen = depth_fetch_generation
-        depth_fetch_result['done'] = False
-        depth_fetch_result['depth'] = None
-        depth_fetch_result['error'] = None
-        row = current_depth_row
-
-        def fetcher():
-            secid = _row_to_secid(row)
-            try:
-                depth = fetch_depth_data(secid, retries=2)
-                if depth is not None and is_etf(row):
-                    try:
-                        iopv = fetch_etf_iopv(secid, retries=2)
-                        if iopv is not None:
-                            depth['iopv'] = iopv
-                    except Exception:
-                        pass
-                error = None
-            except Exception as e:
-                depth = None
-                error = str(e)
-            # 只有最新一次请求的结果才生效，避免旧线程覆盖当前股票
-            if gen == depth_fetch_generation:
-                if depth is not None:
-                    depth['_fetched_at'] = time.strftime('%Y-%m-%d %H:%M:%S')
-                    depth_cache[secid] = depth
-                depth_fetch_result['depth'] = depth
-                depth_fetch_result['error'] = error
-                depth_fetch_result['done'] = True
-
-        depth_fetch_thread = threading.Thread(target=fetcher, daemon=True)
-        depth_fetch_thread.start()
-
-    def is_fetching_depth():
-        return depth_fetch_thread is not None and depth_fetch_thread.is_alive()
-
-    def _depth_for_row(row):
-        """取该股票的五档数据：缓存命中直接填充显示，否则先用骨架占位。"""
-        cached = depth_cache.get(_row_to_secid(row))
-        return cached if cached is not None else _build_depth_skeleton(row)
-
-    clear_screen()
+    if has_console:
+        sys.stdout.write('\x1b[?25l')  # 隐藏光标
+        sys.stdout.flush()
     try:
-        # 首次加载（后台获取，不阻塞按键，期间可 ←/Esc 退出）
-        start_async_list_fetch()
-        clear_screen()
-        print("正在加载行情数据...")
-        while not list_fetch_result['done']:
-            if wait_for_key_or_timeout(0.1) in ('ESC', 'LEFT'):
-                return
-        err = apply_list_result()
-        if err:
-            print(err)
-            return
-
-        needs_redraw = True
+        display_rows = []
         while True:
-            display_rows = apply_sort(stock_rows, sort_state)
-            if needs_redraw:
-                clear_screen()
-                if in_depth:
-                    print_depth(current_depth, current_depth_row)
+            try:
+                check_window_resize()
+                complete_quote_update()
+                complete_depth_update()
+                complete_market_total_update()
+
+                if boss_mode:
+                    render_frame(build_boss_frame())
+                elif depth_mode:
+                    render_frame(build_depth_frame(depth_row))
                 else:
-                    if selected_idx >= len(display_rows):
-                        selected_idx = max(0, len(display_rows) - 1)
-                    print_quotes(
-                        display_rows, index_rows, show_index, highlight_idx=selected_idx,
-                        data_time=last_quote_success, status=list_status,
-                    )
-                    hint = sort_hint(sort_state)
-                    print(f"\n[↑↓ 选择  Enter/→ 盘口  R 刷新  C 涨跌幅  V 量比  ←/Esc 退出] {hint}")
-                needs_redraw = False
+                    stock_rows = get_cached_rows(stock_quote_cache, stock_secids)
+                    index_rows = get_cached_rows(index_quote_cache, index_secids)
+                    apply_half_year_pct(stock_rows)
+                    display_rows = get_sorted_rows(stock_rows, sort_state)
+                    if cursor_index < 0:
+                        cursor_index = 0
+                    if cursor_index >= len(display_rows):
+                        cursor_index = max(0, len(display_rows) - 1)
+                    render_frame(build_list_frame(display_rows, index_rows, cursor_index))
 
-            # 等待期间保持原帧，数据到达或状态变化后才重绘
-            wait_interval = 0.1 if in_depth and is_fetching_depth() else interval
-            key = wait_for_key_or_timeout(wait_interval)
+                if fetch_hy and stock_quote_cache:
+                    complete_half_year_update()
+                    if time.time() >= next_hy_start_time:
+                        start_half_year_update(stock_rows)
+                        globals()['next_hy_start_time'] = time.time() + hy_start_interval
+                complete_pepb_update()
+            except Exception as e:
+                sys.stdout.write(f'\x1b[{shutil.get_terminal_size().lines};1H[error] display failed: {e}{RESET}\n')
+                sys.stdout.flush()
 
-            if key is None:
-                if in_depth and depth_fetch_result['done']:
-                    if depth_fetch_result['depth'] is not None:
-                        current_depth = depth_fetch_result['depth']
-                    depth_fetch_result['done'] = False
-                    needs_redraw = True
+            # ── 轮询等待：按键 / 后台任务完成 / 到点分块刷新 ──
+            deadline = time.time() + interval
+            while time.time() < deadline:
+                if not has_console:
+                    # 非控制台环境：只分块刷新，不读按键
+                    time.sleep(0.1)
+                    complete_quote_update()
+                    if time.time() >= next_chunk_time:
+                        update_next_chunk()
                     continue
-                if not in_depth and list_fetch_result['done']:
-                    apply_list_result()
-                    needs_redraw = True
-                    continue
-
-            if key is None:
-                if in_depth:
-                    if not is_fetching_depth():
-                        start_async_depth_fetch()
-                        needs_redraw = True
+                if os.name == 'nt':
+                    time.sleep(0.01)
+                    key = get_key(0)
                 else:
-                    if not is_fetching_list():
-                        start_async_list_fetch()
-                        needs_redraw = True
-                continue
-
-            # ── 按键处理 ──
-            if key in ('ESC', 'LEFT'):
-                if in_depth:
-                    selected_idx = depth_idx
-                    in_depth = False
-                    current_depth = None
-                    current_depth_row = None
-                    depth_rows = []
-                    depth_idx = 0
-                    depth_fetch_generation += 1  # 让旧线程结果失效
-                else:
+                    key = get_key(0.01)
+                updated = complete_quote_update()
+                if updated and not boss_mode:
                     break
+                if complete_depth_update() and depth_mode and not boss_mode:
+                    break
+                if complete_market_total_update() and not boss_mode:
+                    break
+                # 盘口详情每 10 秒自动刷新
+                if depth_mode and time.time() >= depth_next_refresh_time:
+                    depth_next_refresh_time = time.time() + 10
+                    break
+                # 盘口后台数据（五档/均线/PEPB）到达后立即重绘
+                if depth_mode:
+                    if complete_ma_update() or complete_pepb_update():
+                        break
+                # 分块增量刷新：到点只更新缓存，屏幕在 interval 到期时统一重绘
+                if not boss_mode and not depth_mode and time.time() >= next_chunk_time:
+                    update_next_chunk()
+                if key is None:
+                    continue
+                if len(key) == 1 and key.isalpha():
+                    key = key.upper()
 
-            elif key in ('r', 'R'):
-                if in_depth:
-                    if not is_fetching_depth():
-                        start_async_depth_fetch()
-                else:
-                    if not is_fetching_list():
-                        start_async_list_fetch()
-                needs_redraw = True
-                continue
+                # ── 按键处理（对应 ps1 switch） ──
+                action = None
+                if key == 'ESC':
+                    action = 'DepthExit' if depth_mode else 'Exit'
+                elif key == 'LEFT':
+                    action = 'DepthExit' if depth_mode else 'Exit'
+                elif key in ('R',):
+                    action = 'Refresh'
+                elif key in ('B', 'F9'):
+                    action = 'Hide'
+                elif key == 'S':
+                    action = None if depth_mode else 'Mode'
+                elif key == 'C':
+                    action = None if depth_mode else 'SortPct'
+                elif key == 'V':
+                    action = None if depth_mode else 'SortVR'
+                elif key == 'UP':
+                    action = 'DepthPrev' if depth_mode else 'CursorUp'
+                elif key == 'DOWN':
+                    action = 'DepthNext' if depth_mode else 'CursorDown'
+                elif key in ('RIGHT', 'ENTER'):
+                    action = None if depth_mode else 'DepthEnter'
 
-            elif key in ('ENTER', 'RIGHT'):
-                if not in_depth and 0 <= selected_idx < len(display_rows):
-                    depth_rows = list(display_rows)
-                    depth_idx = selected_idx
-                    current_depth_row = depth_rows[depth_idx]
-                    current_depth = _depth_for_row(current_depth_row)
-                    in_depth = True
-                    start_async_depth_fetch()
-                needs_redraw = True
-                continue
+                if action is None:
+                    continue
 
-            elif key == 'UP':
-                if in_depth:
-                    if depth_idx > 0:
-                        depth_idx -= 1
-                        current_depth_row = depth_rows[depth_idx]
-                        current_depth = _depth_for_row(current_depth_row)
-                        start_async_depth_fetch()
-                elif selected_idx > 0:
-                    selected_idx -= 1
-
-            elif key == 'DOWN':
-                if in_depth:
-                    if depth_idx < len(depth_rows) - 1:
-                        depth_idx += 1
-                        current_depth_row = depth_rows[depth_idx]
-                        current_depth = _depth_for_row(current_depth_row)
-                        start_async_depth_fetch()
-                elif selected_idx < len(display_rows) - 1:
-                    selected_idx += 1
-
-            elif key in ('c', 'C'):
-                if not in_depth:
-                    sort_state['c'] = (sort_state['c'] + 1) % 2
+                if action == 'Exit':
+                    return
+                elif action == 'Refresh':
+                    if depth_mode:
+                        restart_depth_update(depth_secid, depth_row.get(F_NAME, ''))
+                        depth_next_refresh_time = time.time() + 10
+                    else:
+                        all_secids = list(stock_secids) + list(index_secids)
+                        if start_quote_update(all_secids, timeout=10):
+                            globals()['next_chunk_time'] = time.time() + chunk_interval
+                    break
+                elif action == 'Hide':
+                    boss_mode = not boss_mode
+                    if not boss_mode:
+                        force_redraw()
+                    break
+                elif action == 'Mode':
+                    stealth = not stealth
+                    show_index = not show_index
+                    if has_console:
+                        set_title('System' if stealth else '行情监控')
+                    # 模式所需字段由后台全量刷新补齐
+                    all_secids = list(stock_secids) + list(index_secids)
+                    start_quote_update(all_secids, timeout=10)
+                    force_redraw()
+                    break
+                elif action == 'SortPct':
+                    sort_state['c'] = 1 if sort_state['c'] == 0 else 0
                     sort_state['v'] = 0
-
-            elif key in ('v', 'V'):
-                if not in_depth:
-                    sort_state['v'] = (sort_state['v'] + 1) % 2
+                    break
+                elif action == 'SortVR':
+                    sort_state['v'] = 1 if sort_state['v'] == 0 else 0
                     sort_state['c'] = 0
-
-            needs_redraw = True
-
+                    break
+                elif action == 'CursorUp':
+                    if display_rows:
+                        cursor_index = (cursor_index - 1 + len(display_rows)) % len(display_rows)
+                    # 不 break：仅更新光标，帧差异重绘只改两行
+                elif action == 'CursorDown':
+                    if display_rows:
+                        cursor_index = (cursor_index + 1) % len(display_rows)
+                elif action == 'DepthEnter':
+                    if not depth_mode and display_rows:
+                        enter_depth_mode(display_rows[cursor_index], display_rows, cursor_index)
+                    break
+                elif action == 'DepthExit':
+                    if depth_mode:
+                        cursor_index = depth_stock_index
+                        exit_depth_mode()
+                    break
+                elif action == 'DepthPrev':
+                    if depth_mode and depth_stock_rows:
+                        depth_stock_index = (depth_stock_index - 1 + len(depth_stock_rows)) % len(depth_stock_rows)
+                        depth_row = depth_stock_rows[depth_stock_index]
+                        depth_secid = row_secid(depth_row)
+                        depth_next_refresh_time = time.time() + 10
+                        force_redraw()
+                    break
+                elif action == 'DepthNext':
+                    if depth_mode and depth_stock_rows:
+                        depth_stock_index = (depth_stock_index + 1) % len(depth_stock_rows)
+                        depth_row = depth_stock_rows[depth_stock_index]
+                        depth_secid = row_secid(depth_row)
+                        depth_next_refresh_time = time.time() + 10
+                        force_redraw()
+                    break
+                # 光标移动后立即重绘（跳出内层轮询）
+                if action in ('CursorUp', 'CursorDown'):
+                    break
     except KeyboardInterrupt:
         pass
     finally:
+        save_depth_cache()
+        if has_console:
+            sys.stdout.write('\x1b[?25h')  # 恢复光标
+            set_title('')
+            sys.stdout.flush()
         clear_screen()
-        print("已退出")
-
-
-def print_help(script_name='watch_quotes.py'):
-    print(f"用法: python {script_name} [刷新秒数] [--index on|off] [--once] [-h]")
-    print()
-    print("参数:")
-    print("  刷新秒数          自动刷新间隔，默认 3 秒")
-    print("  --index on|off    是否显示指数方块，默认 on")
-    print("  --once            只取一次数据后退出")
-    print("  -h, --help        显示此帮助信息")
-    print()
-    print("快捷键:")
-    print("  ↑/↓      移动光标选择股票")
-    print("  Enter/→  查看选中股票的盘口详情")
-    print("  R        立即刷新数据")
-    print("  C        按涨跌幅排序（第一次高到低，第二次恢复原顺序）")
-    print("  V        按量比排序（第一次高到低，第二次恢复原顺序）")
-    print("  ←/Esc    退出盘口或退出程序")
-    print("  Ctrl+C   强制退出")
+        print('已退出')
 
 
 if __name__ == '__main__':
