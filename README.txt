@@ -3,8 +3,9 @@
 
 使用方法
 --------
-1. 双击 watch.cmd，默认 15 秒刷新，隐蔽模式
-2. 或命令行运行：watch.cmd [刷新秒数] [参数]
+Windows：双击 watch.cmd，或命令行运行 watch.cmd [刷新秒数] [参数]。
+macOS / Linux：运行 ./watch.sh [刷新秒数] [参数]，参数与 watch.cmd 完全一致。
+两端功能一致，默认 15 秒刷新、隐蔽模式。
 
 常用命令
 --------
@@ -55,7 +56,7 @@
   watch_quotes.ps1     主程序（PowerShell）
   quote_worker.ps1     后台行情获取（东财 / 新浪）
   market_worker.ps1    后台三市历史成交额获取
-  watch_quotes.py      Python 备用版本
+  watch_quotes.py      Python 主程序（macOS/Linux，与 PowerShell 版功能一致）
   quotes_core.py       Python 数据源与格式化工具
   watchlist.json       自选股配置
   .secids_cache.json        股票代码缓存（删除后会重新搜索）
@@ -63,7 +64,9 @@
   .market_total_cache.json  沪深京三市场成交额缓存（删除后会重新获取）
   .ma_cache.json            个股日均线缓存（5/10/20/30/120/250 日，删除后会重新计算）
   .pepb_cache.json          个股 PE/PB 缓存（删除后会重新计算）
-  verify.ps1                修改后自检脚本：验证编码与一次运行是否正常
+  .depth_cache.json         盘口五档缓存（3 分钟内有效，过期自动清除）
+  verify.ps1                Windows 修改后自检：验证编码与一次运行是否正常
+  verify.sh                 macOS/Linux 自检：BOM、核心逻辑自测与一次真实取数
 
 行情数据源与冗余
 ----------------
@@ -76,7 +79,7 @@
 
 注意事项
 --------
-- 办公模式默认灰白英文显示，窗口标题为 System
+- 办公模式默认单色英文显示，窗口标题为 System；Python 版文字颜色跟随终端配色，深浅色主题终端均可正常显示
 - 按 B 键立即伪装成 npm 构建日志，再按恢复
 - 修改 watchlist.json 可增删股票和指数；名称需与行情搜索结果的正式名称完全一致
 - 仅使用键盘操作，鼠标点击和控制台鼠标捕获已停用
@@ -98,19 +101,15 @@ Windows PowerShell 5.1 读取没有 BOM 的脚本时会按系统默认编码（G
 
 界面刷新说明
 ------------
-隐蔽列表通过 $host.UI.RawUI.SetBufferContents + NewBufferCellArray 写入，
-只重绘发生变化的行；网络结果统一由后台任务接收，不在数据层直接打印警告。
+PowerShell 版：隐蔽列表通过 $host.UI.RawUI.SetBufferContents + NewBufferCellArray 写入。
+Python 版（macOS/Linux）：用 ANSI 光标定位按帧重绘。两端都只重写内容变化的行，
+网络结果统一由后台任务接收，不在数据层直接打印警告。
 普通模式和盘口页在窗口尺寸变化时会重建布局，过宽内容按窗口宽度截断。
 
 名称列固定 8 列（= 4 个汉字宽），不足补空格，超过按显示宽度截断。
 行情标题显示最近一次成功取数时间；失败或部分数据过旧时会显示状态提示，
 不会把单纯的界面重绘时间当作行情更新时间。
 
-若再次出现闪屏，可运行：
-
-    powershell -ExecutionPolicy Bypass -File .dsh_tests\run_verify.ps1
-
-它会在独立窗口里跑 4 帧，并将预期内容与实际屏幕逐行比对到
-.dsh_tests\verify_frame.log。双击 watch-debug.cmd 可开启写屏日志，
+若再次出现闪屏，双击 watch-debug.cmd 可开启写屏日志，
 日志文件为 .frame_log.txt。脚本保留 $ProgressPreference = 'SilentlyContinue'，
 避免 PowerShell 网络进度条干扰控制台。
