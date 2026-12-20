@@ -65,7 +65,12 @@ if ($Secids.Count -gt 0) {
     $url = 'https://push2.eastmoney.com/api/qt/ulist.np/get?fltt=2&invt=2&fields=' + $Fields + '&secids=' + ($Secids -join ',')
     for ($attempt = 0; $attempt -lt 2 -and $rows.Count -eq 0; $attempt++) {
         try {
-            $data = Invoke-RestMethod -Uri $url -TimeoutSec $Timeout -UseBasicParsing -DisableKeepAlive -Headers @{ 'User-Agent' = 'Mozilla/5.0'; 'Referer' = 'https://quote.eastmoney.com/' }
+            # EastMoney returns "Content-Type: application/json" without charset;
+            # PS 5.1 Invoke-RestMethod would decode the UTF-8 body as ISO-8859-1 and
+            # garble Chinese names, so read raw bytes and decode as UTF-8 explicitly
+            # (same as Fetch-Json in watch_quotes.ps1).
+            $response = Invoke-WebRequest -Uri $url -TimeoutSec $Timeout -UseBasicParsing -DisableKeepAlive -Headers @{ 'User-Agent' = 'Mozilla/5.0'; 'Referer' = 'https://quote.eastmoney.com/' }
+            $data = [Text.Encoding]::UTF8.GetString($response.RawContentStream.ToArray()) | ConvertFrom-Json
             if ($data.data.diff) { $rows = @($data.data.diff) }
         } catch {
             $errorText = $_.Exception.Message
