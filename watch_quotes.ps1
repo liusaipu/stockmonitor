@@ -37,6 +37,8 @@ $script:ESC = [char]27
 $script:ROW_BG_DARK = $script:ESC + '[48;5;240m'   # 深色终端：#585858
 $script:ROW_BG_LIGHT = $script:ESC + '[48;5;254m'  # 浅色终端：#e4e4e4
 $script:RowBgOdd = ''                              # 启动时按终端主题探测后填充
+$script:RowBgOddCell = 'DarkGray'                  # 隔行带的缓冲单元格背景色（与 RowBgOdd 对应）
+$script:ConsoleBg = 'Black'                        # 控制台默认背景色，启动时探测后填充
 # ---------- 基础工具 ----------
 
 function Fetch-Json($url, $timeout = 15, $retries = 1) {
@@ -1656,8 +1658,11 @@ function Print-StockRowAt($r, $j, $stealth, $hasCursor, [ref]$frameLines) {
         $pctStr = Pad-Left "$pct%" 8
         $suffix = ' ' + (Pad-Left $change 8) + ' ' + (Pad-Left $price 7) + ' ' + (Pad-Left $prevClose 7) + ' ' + (Pad-Left $openPrice 7) + $openArrow + ' ' + (Pad-Left $high 7) + ' ' + (Pad-Left $low 7) + ' ' + (Pad-Left $vr 7) + ' ' + (Pad-Left $turnover 8) + ' ' + (Pad-Left $amount 9) + ' ' + (Pad-Left "$hyPct%" 10)
         $line = $prefix + $pctStr + $suffix
-        if ($script:hasConsole) { $line = Truncate-ToWidth $line ([Console]::WindowWidth - 1) }
-        if ($script:hasConsole -and $j % 2 -eq 1 -and $script:RowBgOdd -ne '') {
+        if ($frameLines -ne $null) {
+            $bg = $script:ConsoleBg
+            if ($j % 2 -eq 1 -and $script:RowBgOdd -ne '') { $bg = $script:RowBgOddCell }
+            $frameLines.Value += [PSCustomObject]@{ Text = $line; Fg = 'White'; Bg = $bg }
+        } elseif ($script:hasConsole -and $j % 2 -eq 1 -and $script:RowBgOdd -ne '') {
             # 与 macOS 版一致：奇数行整宽铺上隔行带色
             $band = Pad-Right $line ([Console]::WindowWidth - 1)
             [Console]::WriteLine($script:RowBgOdd + $band + $script:ESC + '[0m')
@@ -1687,7 +1692,11 @@ function Print-StockRows($rows, $stealth, $cursorIndex = -1, [ref]$frameLines) {
         }
     } else {
         $header = ' ' + (Pad-Left '代码' 7) + ' ' + (Pad-Right '名称' 8) + ' ' + (Pad-Left '涨跌幅' 8) + ' ' + (Pad-Left '涨跌额' 8) + ' ' + (Pad-Left '最新' 7) + ' ' + (Pad-Left '昨收' 7) + ' ' + (Pad-Left '今开' 8) + ' ' + (Pad-Left '最高' 7) + ' ' + (Pad-Left '最低' 7) + ' ' + (Pad-Left '量比' 7) + ' ' + (Pad-Left '换手%' 8) + ' ' + (Pad-Left '成交额' 9) + ' ' + (Pad-Left '半年涨跌' 10)
-        if ($script:hasConsole) {
+        if ($frameLines -ne $null) {
+            $sepLine = '-' * $NORMAL_TABLE_WIDTH
+            $frameLines.Value += [PSCustomObject]@{ Text = $header; Fg = 'White'; Bg = $script:ConsoleBg }
+            $frameLines.Value += [PSCustomObject]@{ Text = $sepLine; Fg = 'DarkGray'; Bg = $script:ConsoleBg }
+        } elseif ($script:hasConsole) {
             $width = [Console]::WindowWidth - 1
             Write-Host (Truncate-ToWidth $header $width)
             Write-Host ('-' * [math]::Min($NORMAL_TABLE_WIDTH, $width))
@@ -1705,22 +1714,20 @@ function Print-StockRows($rows, $stealth, $cursorIndex = -1, [ref]$frameLines) {
 
 function Update-Cursor($oldIndex, $newIndex, $rows, $stealth) {
     # 仅更新行首的光标字符，避免重绘整行带来的闪烁与延迟
-    # 使用 [Console]::Write 直接输出，确保立即刷新到屏幕
+    # 走缓冲单元格写入（单格 NewBufferCellArray），与整帧渲染保持一致
     if ($script:stockTableHeaderY -eq $null -or -not $rows -or $rows.Count -eq 0) { return }
+    if (-not $script:hasConsole) { return }
     $rowsStartY = $script:stockTableHeaderY + 2
     foreach ($idx in @($oldIndex, $newIndex)) {
         if ($idx -lt 0 -or $idx -ge $rows.Count) { continue }
-        try {
-            [Console]::SetCursorPosition(0, $rowsStartY + $idx)
-        } catch { continue }
         $ch = if ($idx -eq $newIndex) { '>' } elseif (Test-QuoteStale $rows[$idx]) { '!' } else { ' ' }
-        if (-not $stealth) {
-            $seq = $script:ESC + '[97m'
-            if ($idx % 2 -eq 1 -and $script:RowBgOdd -ne '') { $seq += $script:RowBgOdd }
-            [Console]::Write($seq + $ch + $script:ESC + '[0m')
-        } else {
-            [Console]::Write($ch)
-        }
+        $fg = if ($stealth) { 'Gray' } else { 'White' }
+        $bg = $script:ConsoleBg
+        if (-not $stealth -and $idx % 2 -eq 1 -and $script:RowBgOdd -ne '') { $bg = $script:RowBgOddCell }
+        try {
+            $buffer = $host.UI.RawUI.NewBufferCellArray(@([string]$ch), $fg, $bg)
+            $host.UI.RawUI.SetBufferContents(@{X = 0; Y = $rowsStartY + $idx}, $buffer)
+        } catch {}
     }
 }
 
@@ -1729,7 +1736,11 @@ function Print-IndexRows($rows, $stealth, [ref]$frameLines) {
     $tableWidth = if ($stealth) { $STEALTH_TABLE_WIDTH } else { $NORMAL_TABLE_WIDTH }
     $sep = '-' * $tableWidth
     if ($frameLines -ne $null) {
-        $frameLines.Value += $sep
+        if ($stealth) {
+            $frameLines.Value += $sep
+        } else {
+            $frameLines.Value += [PSCustomObject]@{ Text = $sep; Fg = 'DarkGray'; Bg = $script:ConsoleBg }
+        }
     } else {
         Write-Host $sep -ForegroundColor DarkGray
     }
@@ -1791,9 +1802,14 @@ function Print-IndexRows($rows, $stealth, [ref]$frameLines) {
             $line1 += $part1
             $line2 += $part2
         }
-        $width = if ($script:hasConsole) { [math]::Min($tableWidth, [Console]::WindowWidth - 1) } else { $tableWidth }
-        Write-Host (Pad-Right $line1 $width)
-        Write-Host (Pad-Right $line2 $width)
+        if ($frameLines -ne $null) {
+            $frameLines.Value += [PSCustomObject]@{ Text = $line1; Fg = 'White'; Bg = $script:ConsoleBg }
+            $frameLines.Value += [PSCustomObject]@{ Text = $line2; Fg = 'White'; Bg = $script:ConsoleBg }
+        } else {
+            $width = if ($script:hasConsole) { [math]::Min($tableWidth, [Console]::WindowWidth - 1) } else { $tableWidth }
+            Write-Host (Pad-Right $line1 $width)
+            Write-Host (Pad-Right $line2 $width)
+        }
     }
 }
 
@@ -1845,7 +1861,11 @@ function Print-MarketTotal($info, $stealth, [ref]$frameLines) {
     }
     $paddedLine = Pad-Right $line $tableWidth
     if ($frameLines -ne $null) {
-        $frameLines.Value += $paddedLine
+        if ($stealth) {
+            $frameLines.Value += $paddedLine
+        } else {
+            $frameLines.Value += [PSCustomObject]@{ Text = $paddedLine; Fg = 'White'; Bg = $script:ConsoleBg }
+        }
     } else {
         Write-Host $paddedLine
     }
@@ -1857,7 +1877,11 @@ function Print-MarketTotal($info, $stealth, [ref]$frameLines) {
 #   1) WriteConsoleOutputW 按“单元格”写：汉字后面会多占一列 -> 整行右移、与表头错位；
 #   2) WriteConsoleOutputCharacterW 按“字符”写：汉字会被重复画一次 -> 名称变成“瑞瑞联联…”；
 #   3) PowerShell 自带的 $host.UI.RawUI.SetBufferContents + NewBufferCellArray：渲染正确。
-# 因此这里保持用 3)，并且只重画内容发生变化的行，把刷新量降到最小，减少闪烁。
+# 因此全程序（隐蔽列表、普通红绿列表、盘口页、按钮栏、光标）统一用 3) 写屏。
+# 另一个原因：watch.cmd 用 chcp 65001（UTF-8）启动，旧版控制台宿主（conhost）
+# 对 UTF-8 文本输出无法识别全角字符宽度，会把汉字挤成一列宽（名称挤在一起）；
+# 缓冲单元格写入直接存 UTF-16 字符，不受代码页影响。
+# 每帧只重画内容发生变化的行，把刷新量降到最小，减少闪烁。
 #
 # 需要抓刷新时序时，设置环境变量 WATCH_FRAME_LOG=1 再启动，
 # 每次写屏会往 .frame_log.txt 追加一行（默认不写任何文件）。
@@ -1869,14 +1893,9 @@ function Write-FrameLog($text) {
 }
 
 function Write-WarnLine($text) {
-    # 提示信息会写到光标所在的屏幕位置，可能把隐蔽模式的表格顶动/滚屏，
-    # 所以隐蔽模式下不打印，只在开启 WATCH_FRAME_LOG=1 时记入日志；
-    # 详情模式（中文红绿）仍然照常打印。
-    if ($stealth) {
-        Write-FrameLog $text
-    } else {
-        Write-Host $text -ForegroundColor DarkGray
-    }
+    # 两种模式都是固定缓冲区帧，直接 Write-Host 会写穿帧且不会被差异重绘修复，
+    # 所以警告统一只记入日志（WATCH_FRAME_LOG=1 时写 .frame_log.txt）。
+    Write-FrameLog $text
 }
 
 function Write-FrameLine($y, $line, $fgColor, $bgColor) {
@@ -1890,10 +1909,36 @@ function Write-FrameLine($y, $line, $fgColor, $bgColor) {
     }
 }
 
+function Ensure-BufferSize($width, $height) {
+    # 缓冲区至少要装得下整帧再多留一行给光标，避免写入把窗口顶上去
+    try {
+        $bufSize = $host.UI.RawUI.BufferSize
+        $newWidth = $bufSize.Width
+        $newHeight = $bufSize.Height
+        $needResize = $false
+        if ($bufSize.Width -lt $width) { $newWidth = $width; $needResize = $true }
+        if ($bufSize.Height -lt $height) { $newHeight = $height; $needResize = $true }
+        if ($needResize) {
+            try { $host.UI.RawUI.BufferSize = @{Width = $newWidth; Height = $newHeight} } catch {}
+        }
+    } catch {}
+}
+
+function ConvertTo-FrameEntry($line, $fgColor, $bgColor) {
+    # 统一行格式：普通字符串用默认颜色；PSCustomObject 可带 Text/Fg/Bg 逐行颜色
+    if ($line -is [string]) {
+        return [PSCustomObject]@{ Text = $line; Fg = $fgColor; Bg = $bgColor }
+    }
+    $bg = $line.Bg
+    if ($null -eq $bg -or "$bg" -eq '') { $bg = $bgColor }
+    return [PSCustomObject]@{ Text = "$($line.Text)"; Fg = $line.Fg; Bg = $bg }
+}
+
 function Write-Frame($lines, $fgColor = 'Gray', $bgColor = 'Black') {
     if (-not $script:hasConsole) {
         foreach ($line in $lines) {
-            Write-Host $line -ForegroundColor $fgColor
+            $entry = ConvertTo-FrameEntry $line $fgColor $bgColor
+            Write-Host $entry.Text -ForegroundColor $entry.Fg
         }
         return
     }
@@ -1902,26 +1947,16 @@ function Write-Frame($lines, $fgColor = 'Gray', $bgColor = 'Black') {
     # 先把所有行按窗口宽度补齐/截断，保证差异比较基于实际显示内容
     $paddedLines = @()
     foreach ($line in $lines) {
-        $pad = $windowWidth - (Measure-DisplayWidth $line)
+        $entry = ConvertTo-FrameEntry $line $fgColor $bgColor
+        $pad = $windowWidth - (Measure-DisplayWidth $entry.Text)
         if ($pad -gt 0) {
-            $line += ' ' * $pad
+            $entry.Text += ' ' * $pad
         } elseif ($pad -lt 0) {
-            $line = Truncate-ToWidth $line $windowWidth
+            $entry.Text = Truncate-ToWidth $entry.Text $windowWidth
         }
-        $paddedLines += $line
+        $paddedLines += $entry
     }
-    # 缓冲区至少要装得下整帧再多留一行给光标，避免写入把窗口顶上去
-    try {
-        $bufSize = $host.UI.RawUI.BufferSize
-        $newWidth = $bufSize.Width
-        $newHeight = $bufSize.Height
-        $needResize = $false
-        if ($bufSize.Width -lt $windowWidth) { $newWidth = $windowWidth; $needResize = $true }
-        if ($bufSize.Height -lt ($paddedLines.Count + 1)) { $newHeight = $paddedLines.Count + 1; $needResize = $true }
-        if ($needResize) {
-            try { $host.UI.RawUI.BufferSize = @{Width = $newWidth; Height = $newHeight} } catch {}
-        }
-    } catch {}
+    Ensure-BufferSize $windowWidth ($paddedLines.Count + 1)
     # 窗口被滚动过（例如提示信息把内容顶上去）时整屏重画并回到顶部
     $force = $false
     try { if ([Console]::WindowTop -ne 0) { $force = $true } } catch {}
@@ -1932,7 +1967,7 @@ function Write-Frame($lines, $fgColor = 'Gray', $bgColor = 'Black') {
             try { $host.UI.RawUI.WindowPosition = @{X = 0; Y = 0} } catch {}
         }
         for ($i = 0; $i -lt $paddedLines.Count; $i++) {
-            if (-not (Write-FrameLine $i $paddedLines[$i] $fgColor $bgColor)) { break }
+            if (-not (Write-FrameLine $i $paddedLines[$i].Text $paddedLines[$i].Fg $paddedLines[$i].Bg)) { break }
         }
         $fill = [math]::Max(0, $windowHeight - $paddedLines.Count)
         for ($i = 0; $i -lt $fill; $i++) {
@@ -1942,10 +1977,11 @@ function Write-Frame($lines, $fgColor = 'Gray', $bgColor = 'Black') {
     } else {
         $changed = @()
         for ($i = 0; $i -lt $paddedLines.Count; $i++) {
-            if ($paddedLines[$i] -ne $lastLines[$i]) { $changed += $i }
+            $prev = ConvertTo-FrameEntry $lastLines[$i] $fgColor $bgColor
+            if ($paddedLines[$i].Text -ne $prev.Text -or $paddedLines[$i].Fg -ne $prev.Fg -or $paddedLines[$i].Bg -ne $prev.Bg) { $changed += $i }
         }
         foreach ($i in $changed) {
-            [void](Write-FrameLine $i $paddedLines[$i] $fgColor $bgColor)
+            [void](Write-FrameLine $i $paddedLines[$i].Text $paddedLines[$i].Fg $paddedLines[$i].Bg)
         }
         if ($changed.Count -gt 0) { Write-FrameLog ("diff rows=[$($changed -join ',')]") }
     }
@@ -2041,8 +2077,9 @@ public class ConsoleOutputHelper {
     return $updatedCount
 }
 
-function Print-Quotes($stockRows, $indexRows, $showIndex, $stealth, $cursorIndex = -1, $buttonBarText = $null) {
+function Print-Quotes($stockRows, $indexRows, $showIndex, $stealth, $cursorIndex = -1, $buttonInfo = $null) {
     $now = if ($script:lastQuoteSuccess -ne $null) { $script:lastQuoteSuccess.ToString('HH:mm:ss') } else { '--:--:--' }
+    $hasButton = ($buttonInfo -ne $null -and -not [string]::IsNullOrEmpty($buttonInfo.Text))
     if ($stealth) {
         $frameLines = @()
         $frameLines += "System Monitor  |  Data: $now (Refresh: ${interval}s)"
@@ -2057,27 +2094,37 @@ function Print-Quotes($stockRows, $indexRows, $showIndex, $stealth, $cursorIndex
             Print-MarketTotal $marketInfo $stealth ([ref]$frameLines)
         }
         # 把按钮栏也纳入统一缓冲区，避免单独 Write-Host 重绘时闪烁
-        if (-not [string]::IsNullOrEmpty($buttonBarText)) {
+        if ($hasButton) {
             $frameLines += ""
-            $frameLines += $buttonBarText
+            $frameLines += $buttonInfo.Text
         }
         if ($script:quoteStatus) { $frameLines += $script:quoteStatus }
         Write-Frame $frameLines 'Gray'
     } else {
-        Write-Host "自选股行情 ($($stockRows.Count) 只)    行情时间: $now (${interval} 秒自动刷新)"
+        # 普通（中文红绿）模式与隐蔽模式一样整页走缓冲单元格写入：
+        # chcp 65001 下旧版控制台无法识别全角字符宽度，Write-Host 会把中文名称挤在一起
+        $frameLines = @()
+        $frameLines += [PSCustomObject]@{ Text = "自选股行情 ($($stockRows.Count) 只)    行情时间: $now (${interval} 秒自动刷新)"; Fg = 'White'; Bg = $script:ConsoleBg }
         if ($stockRows.Count -gt 0) {
-            Print-StockRows $stockRows $stealth $cursorIndex
+            Print-StockRows $stockRows $stealth $cursorIndex ([ref]$frameLines)
         }
         $rowsToShow = @()
         if ($showIndex) {
             $rowsToShow = $indexRows
         }
         if ($rowsToShow.Count -gt 0) {
-            Print-IndexRows $rowsToShow $stealth
+            Print-IndexRows $rowsToShow $stealth ([ref]$frameLines)
             $marketInfo = Get-MarketTotalAmounts $indexRows
-            Print-MarketTotal $marketInfo $stealth
+            Print-MarketTotal $marketInfo $stealth ([ref]$frameLines)
         }
-        if ($script:quoteStatus) { Write-Host $script:quoteStatus }
+        if ($script:quoteStatus) {
+            $frameLines += [PSCustomObject]@{ Text = $script:quoteStatus; Fg = 'DarkGray'; Bg = $script:ConsoleBg }
+        }
+        if ($hasButton) {
+            $frameLines += [PSCustomObject]@{ Text = ''; Fg = 'White'; Bg = $script:ConsoleBg }
+            $frameLines += [PSCustomObject]@{ Text = $buttonInfo.Text; Fg = $buttonInfo.Fg; Bg = $buttonInfo.Bg }
+        }
+        Write-Frame $frameLines 'White' $script:ConsoleBg
     }
 }
 
@@ -2311,40 +2358,52 @@ function Show-DepthView($row, $stealth) {
     }
     $depthTime = if ($d.fetched_at) { $d.fetched_at } else { '等待后台刷新' }
     $lines += [PSCustomObject]@{ Text = "盘口数据时间: $depthTime"; Color = 'DarkGray' }
+    # 按钮栏并入统一帧，走缓冲单元格写入（CP65001 下中文不会被挤压）
+    $depthButtonInfo = Get-ButtonBarInfo $stealth $true
+    $lines += [PSCustomObject]@{ Text = ''; Color = $normalFg }
+    $lines += [PSCustomObject]@{ Text = $depthButtonInfo.Text; Color = $depthButtonInfo.Fg; Bg = $depthButtonInfo.Bg }
     # 增量渲染：首次全屏绘制，之后只重写变化的行
     try {
-        if (-not $script:depthViewDrawn) {
+        if (-not $script:hasConsole) {
             Clear-Host
-            for ($i = 0; $i -lt $lines.Count; $i++) {
-                [Console]::SetCursorPosition(0, $i)
-                $text = Truncate-ToWidth $lines[$i].Text ([Console]::WindowWidth - 1)
-                $pad = [Console]::WindowWidth - 1 - (Measure-DisplayWidth $text)
-                if ($pad -gt 0) { $text += ' ' * $pad }
-                Write-Host $text -ForegroundColor $lines[$i].Color -NoNewline
+            foreach ($line in $lines) {
+                Write-Host $line.Text -ForegroundColor $line.Color
             }
             $script:depthViewDrawn = $true
         } else {
-            for ($i = 0; $i -lt $lines.Count; $i++) {
-                $prev = $script:depthViewLast[$i]
-                if ($prev -eq $null -or $lines[$i].Text -ne $prev.Text -or $lines[$i].Color -ne $prev.Color) {
-                    [Console]::SetCursorPosition(0, $i)
-                    $text = Truncate-ToWidth $lines[$i].Text ([Console]::WindowWidth - 1)
-                    $pad = [Console]::WindowWidth - 1 - (Measure-DisplayWidth $text)
+            $width = [Console]::WindowWidth
+            Ensure-BufferSize $width ($lines.Count + 1)
+            if (-not $script:depthViewDrawn) {
+                Clear-Host
+                for ($i = 0; $i -lt $lines.Count; $i++) {
+                    $bg = if ($lines[$i].Bg) { $lines[$i].Bg } else { $script:ConsoleBg }
+                    $text = Truncate-ToWidth $lines[$i].Text $width
+                    $pad = $width - (Measure-DisplayWidth $text)
                     if ($pad -gt 0) { $text += ' ' * $pad }
-                    Write-Host $text -ForegroundColor $lines[$i].Color -NoNewline
+                    [void](Write-FrameLine $i $text $lines[$i].Color $bg)
+                }
+                $script:depthViewDrawn = $true
+            } else {
+                for ($i = 0; $i -lt $lines.Count; $i++) {
+                    $prev = $script:depthViewLast[$i]
+                    if ($prev -eq $null -or $lines[$i].Text -ne $prev.Text -or $lines[$i].Color -ne $prev.Color) {
+                        $bg = if ($lines[$i].Bg) { $lines[$i].Bg } else { $script:ConsoleBg }
+                        $text = Truncate-ToWidth $lines[$i].Text $width
+                        $pad = $width - (Measure-DisplayWidth $text)
+                        if ($pad -gt 0) { $text += ' ' * $pad }
+                        [void](Write-FrameLine $i $text $lines[$i].Color $bg)
+                    }
+                }
+                # 清除旧的、不再使用的行（多清一行，防止旧按键提示残留）
+                if ($script:depthViewLast.Count -gt $lines.Count) {
+                    for ($i = $lines.Count; $i -le $script:depthViewLast.Count; $i++) {
+                        [void](Write-FrameLine $i (' ' * $width) $normalFg $script:ConsoleBg)
+                    }
                 }
             }
-            # 清除旧的、不再使用的行（多清一行，防止旧按键提示残留）
-            if ($script:depthViewLast.Count -gt $lines.Count) {
-                for ($i = $lines.Count; $i -le $script:depthViewLast.Count; $i++) {
-                    [Console]::SetCursorPosition(0, $i)
-                    [Console]::Write(' ' * [Console]::WindowWidth)
-                }
-            }
+            # 把光标移到最后一行之后，避免光标停在表格中间
+            [Console]::SetCursorPosition(0, [math]::Min($lines.Count, [Console]::WindowHeight - 1))
         }
-        # 把光标移到最后一行末尾，保证后续按键提示能接在盘口下方
-        $lastIdx = $lines.Count - 1
-        [Console]::SetCursorPosition((Measure-DisplayWidth $lines[$lastIdx].Text), $lastIdx)
     } catch {
         # 非控制台环境（如输出被重定向）回退到普通输出
         Clear-Host
@@ -2377,7 +2436,7 @@ function Show-FakeScreen {
 }
 
 function Get-ButtonBarInfo($stealth, $depthMode = $false) {
-    # 返回按钮栏的文本、点击区域和颜色，供统一缓冲区或独立输出使用
+    # 返回按钮栏的文本、点击区域和颜色，供统一缓冲区帧使用
     $buttons = if ($depthMode) {
         @(
             @{ Key='R'; Stealth='R refresh'; Normal='R 刷新' },
@@ -2425,60 +2484,6 @@ function Get-ButtonBarInfo($stealth, $depthMode = $false) {
         Fg = $fg
         Bg = $bg
     }
-}
-
-function Show-ButtonBar($stealth, $depthMode = $false) {
-    $barY = -1
-    try { $barY = $host.UI.RawUI.CursorPosition.Y } catch {}
-    $info = Get-ButtonBarInfo $stealth $depthMode
-    if ($info.Bg -eq $null) {
-        Write-Host $info.Text -ForegroundColor $info.Fg -NoNewline
-    } else {
-        Write-Host $info.Text -ForegroundColor $info.Fg -BackgroundColor $info.Bg -NoNewline
-    }
-    Write-Host ""
-    foreach ($r in $info.Regions) { $r.Y = $barY }
-    return $info.Regions
-}
-
-function Clear-RightSide($bottomY, $contentWidth) {
-    # 清除内容右侧残留：控制台窗口比表格宽时，旧内容会留在右边。
-    if (-not $script:hasConsole -or $bottomY -le 0) { return }
-    try {
-        $width = [Console]::WindowWidth
-        if ($width -le $contentWidth) { return }
-        $blank = ' ' * ($width - $contentWidth)
-        $prevBg = [Console]::BackgroundColor
-        try {
-            [Console]::BackgroundColor = [ConsoleColor]::Black
-            for ($y = 0; $y -lt $bottomY; $y++) {
-                [Console]::SetCursorPosition($contentWidth, $y)
-                [Console]::Write($blank)
-            }
-        } finally {
-            [Console]::BackgroundColor = $prevBg
-        }
-    } catch {}
-}
-
-function Clear-BottomLeftover($newBottomY) {
-    # 清除本帧缩短后底部残留的旧行。
-    if (-not $script:hasConsole) { return }
-    try {
-        $oldBottomY = $script:frameBottomY
-        if ($oldBottomY -le $newBottomY) { return }
-        $width = [Console]::WindowWidth
-        $blank = ' ' * $width
-        $lines = $oldBottomY - $newBottomY
-        $prevBg = [Console]::BackgroundColor
-        try {
-            [Console]::BackgroundColor = [ConsoleColor]::Black
-            [Console]::SetCursorPosition(0, $newBottomY)
-            [Console]::Write(($blank + "`r`n") * $lines)
-        } finally {
-            [Console]::BackgroundColor = $prevBg
-        }
-    } catch {}
 }
 # ---------- 控制台输入（捕获鼠标点击）----------
 $script:consoleInputInitialized = $false
@@ -2657,10 +2662,17 @@ function Initialize-RowBg {
     $bg = Query-TerminalBg
     if ($null -eq $bg) {
         $script:RowBgOdd = $script:ROW_BG_DARK
+        $script:RowBgOddCell = 'DarkGray'
         return
     }
     $lum = 0.2126 * $bg[0] + 0.7152 * $bg[1] + 0.0722 * $bg[2]
-    $script:RowBgOdd = if ($lum -lt 128) { $script:ROW_BG_DARK } else { $script:ROW_BG_LIGHT }
+    if ($lum -lt 128) {
+        $script:RowBgOdd = $script:ROW_BG_DARK
+        $script:RowBgOddCell = 'DarkGray'
+    } else {
+        $script:RowBgOdd = $script:ROW_BG_LIGHT
+        $script:RowBgOddCell = 'Gray'
+    }
 }
 # ---------- 参数解析 ----------
 if ($args -contains '--help' -or $args -contains '-h') {
@@ -2739,13 +2751,18 @@ try {
     $hasConsole = $false
 }
 $script:hasConsole = $hasConsole
+if ($hasConsole) {
+    # 缓冲单元格写入使用与控制台一致的背景色，避免清屏后出现色块
+    try {
+        $bgEnum = [Console]::BackgroundColor
+        if ([int]$bgEnum -ge 0) { $script:ConsoleBg = $bgEnum }
+    } catch {}
+}
 Initialize-RowBg
 if ($hasConsole -and $stealth) {
     try { $host.ui.RawUI.WindowTitle = "System" } catch {}
 }
-# 上一帧底部行号，用于清除本帧缩短后留下的旧行
-$script:frameBottomY = 0
-# 上一帧内容，用于 Stealth 模式差异重绘，只改写变化的行
+# 上一帧内容，用于差异重绘，只改写变化的行
 $script:lastFrameLines = $null
 $script:lastWindowWidth = if ($hasConsole) { [Console]::WindowWidth } else { 0 }
 $script:lastWindowHeight = if ($hasConsole) { [Console]::WindowHeight } else { 0 }
@@ -2829,14 +2846,10 @@ try {
                 $displayRows = Get-SortedRows $stockRows $sortState
                 if ($cursorIndex -lt 0) { $cursorIndex = 0 }
                 if ($cursorIndex -ge $displayRows.Count) { $cursorIndex = [math]::Max(0, $displayRows.Count - 1) }
-                # stealth 模式下把按钮栏也纳入统一缓冲区，避免单独重绘闪烁
-                $buttonInfo = $null
-                $buttonRegions = $null
-                if ($stealth) {
-                    $buttonInfo = Get-ButtonBarInfo $stealth $false
-                    $buttonRegions = $buttonInfo.Regions
-                }
-                Print-Quotes $displayRows $indexRows $showIndex $stealth $cursorIndex $buttonInfo.Text
+                # 两种模式都把按钮栏纳入统一缓冲区帧，整帧走缓冲单元格写入
+                $buttonInfo = Get-ButtonBarInfo $stealth $false
+                $buttonRegions = $buttonInfo.Regions
+                Print-Quotes $displayRows $indexRows $showIndex $stealth $cursorIndex $buttonInfo
             }
             if ($fetchHy -and $script:stockQuoteCache.Count -gt 0) {
                 # 每轮优先应用已完成的后台结果，让缓存数据尽快生效
@@ -2853,23 +2866,7 @@ try {
             if ($first) { if (-not $stealth) { Clear-Host }; $first = $false }
             Write-Host "[error] display failed: $_"
         }
-        # stealth 列表页已经在 Print-Quotes 里统一输出按钮栏；
-        # 这里只处理 depth 视图和非 stealth 模式
-        if ($depthMode -and -not $bossMode) {
-            Write-Host ""
-            Write-Host ""
-            $buttonRegions = Show-ButtonBar $stealth $depthMode
-        } elseif (-not $bossMode -and -not $stealth) {
-            Write-Host ""
-            $buttonRegions = Show-ButtonBar $stealth $depthMode
-            # 清除本帧右侧和底部残留，避免旧内容/错误信息残留在屏幕上
-            try {
-                $newBottomY = [Console]::CursorPosition.Y
-                Clear-RightSide $newBottomY $NORMAL_TABLE_WIDTH
-                Clear-BottomLeftover $newBottomY
-                $script:frameBottomY = $newBottomY
-            } catch {}
-        }
+        if ($depthMode) { $buttonRegions = $null }
         if ($hasConsole) {
             $slept = 0
             :poll while ($slept -lt $interval * 1000) {

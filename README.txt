@@ -101,10 +101,14 @@ Windows PowerShell 5.1 读取没有 BOM 的脚本时会按系统默认编码（G
 
 界面刷新说明
 ------------
-PowerShell 版：隐蔽列表通过 $host.UI.RawUI.SetBufferContents + NewBufferCellArray 写入。
+PowerShell 版：所有界面（隐蔽列表、中文红绿列表、盘口页、按钮栏、光标）统一通过
+$host.UI.RawUI.SetBufferContents + NewBufferCellArray 按缓冲单元格写入。
 Python 版（macOS/Linux）：用 ANSI 光标定位按帧重绘。两端都只重写内容变化的行，
 网络结果统一由后台任务接收，不在数据层直接打印警告。
 普通模式和盘口页在窗口尺寸变化时会重建布局，过宽内容按窗口宽度截断。
+缓冲单元格直接存 UTF-16 字符，不受控制台代码页影响；
+watch.cmd 以 chcp 65001（UTF-8）启动时，旧版控制台宿主对文本输出无法识别
+全角字符宽度，会把中文名称挤在一起，因此不走 Write-Host 文本输出。
 
 名称列固定 8 列（= 4 个汉字宽），不足补空格，超过按显示宽度截断。
 行情标题显示最近一次成功取数时间；失败或部分数据过旧时会显示状态提示，
