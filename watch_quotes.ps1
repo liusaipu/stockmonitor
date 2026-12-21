@@ -2623,55 +2623,23 @@ public class ConsoleVtHelper {
     } catch {}
 }
 
-function Query-TerminalBg {
-    # 通过 OSC 11 查询终端背景色，返回 @(r, g, b)（0-255），失败返回 $null
-    if (-not $script:hasConsole) { return $null }
-    try {
-        [Console]::Out.Write($script:ESC + ']11;?' + $script:ESC + '\')
-        [Console]::Out.Flush()
-        $deadline = (Get-Date).AddMilliseconds(200)
-        $resp = ''
-        while ((Get-Date) -lt $deadline -and $resp.Length -le 64) {
-            if ([Console]::KeyAvailable) {
-                $resp += [char][Console]::In.Read()
-                if ($resp.EndsWith("`a") -or $resp.EndsWith($script:ESC + '\')) { break }
-            } else {
-                Start-Sleep -Milliseconds 10
-            }
-        }
-        # 排掉迟到的应答残留，避免被主循环误读成按键
-        while ([Console]::KeyAvailable) { [void][Console]::In.Read() }
-        $m = [regex]::Match($resp, 'rgb:([0-9a-fA-F]+)/([0-9a-fA-F]+)/([0-9a-fA-F]+)')
-        if (-not $m.Success) { return $null }
-        $vals = @()
-        for ($k = 1; $k -le 3; $k++) {
-            $hex = $m.Groups[$k].Value
-            $max = [math]::Pow(16, $hex.Length) - 1
-            $vals += [int]([Convert]::ToInt32($hex, 16) * 255 / $max)
-        }
-        return $vals
-    } catch {
-        return $null
-    }
-}
-
 function Initialize-RowBg {
-    # 按终端背景明暗选择隔行带色：深色终端深灰带，浅色终端浅灰带
+    # 直接读取 Windows 控制台背景色，避免 OSC 11 应答在行输入模式下回显并阻塞启动
     if (-not $script:hasConsole) { return }
     Enable-VtOutput
-    $bg = Query-TerminalBg
-    if ($null -eq $bg) {
-        $script:RowBgOdd = $script:ROW_BG_DARK
-        $script:RowBgOddCell = 'DarkGray'
-        return
-    }
-    $lum = 0.2126 * $bg[0] + 0.7152 * $bg[1] + 0.0722 * $bg[2]
-    if ($lum -lt 128) {
-        $script:RowBgOdd = $script:ROW_BG_DARK
-        $script:RowBgOddCell = 'DarkGray'
-    } else {
+    $lightBackgrounds = @(
+        [ConsoleColor]::Gray,
+        [ConsoleColor]::White,
+        [ConsoleColor]::Yellow,
+        [ConsoleColor]::Cyan,
+        [ConsoleColor]::Green
+    )
+    if ($script:ConsoleBg -in $lightBackgrounds) {
         $script:RowBgOdd = $script:ROW_BG_LIGHT
         $script:RowBgOddCell = 'Gray'
+    } else {
+        $script:RowBgOdd = $script:ROW_BG_DARK
+        $script:RowBgOddCell = 'DarkGray'
     }
 }
 # ---------- 参数解析 ----------
